@@ -83,8 +83,27 @@ docker compose up -d --build
 2. Укажи **Gemini API Key** (при необходимости адрес прокси) для основного онлайн-режима.
 3. Укажи **Telegram Bot Token**, отправь боту `/start` и нажми автоопределение `chat_id`.
 
-### 3. Прошивка ESP32-S3
-Вариант А (из консоли ESPHome):
+### 3. Схема подключения и прошивка ESP32-S3
+
+![Схема подключения ESP32-S3, INMP441, MAX98357A и WS2812B](docs/wiring_esp32_s3.jpg)
+
+Распиновка по умолчанию в [firmware/esp32_s3_voice.yaml](firmware/esp32_s3_voice.yaml) (ESP32-S3-DevKitC-1 N8R2 / N16R8):
+
+| Модуль | Пин модуля | Пин ESP32-S3 |
+| --- | --- | --- |
+| **INMP441** (микрофон) | `SCK` (`BCLK`) | `GPIO2` |
+| **INMP441** (микрофон) | `WS` (`LRCLK`) | `GPIO3` |
+| **INMP441** (микрофон) | `SD` (`DIN`) | `GPIO4` |
+| **INMP441** (микрофон) | `VDD` / `GND` / `L/R` | `3.3V` / `GND` / `GND` |
+| **MAX98357A** (усилитель) | `LRC` (`LRCLK`) | `GPIO6` |
+| **MAX98357A** (усилитель) | `BCLK` | `GPIO7` |
+| **MAX98357A** (усилитель) | `DIN` (`DOUT` ESP) | `GPIO8` |
+| **MAX98357A** (усилитель) | `Vin` / `GND` | `5V` / `GND` |
+| **WS2812B** (подсветка) | `DIN` | `GPIO48` (встроенный LED; для внешней ленты задайте нужный GPIO в `esp32_s3_voice.yaml`) |
+
+> На платах ESP32-S3 DevKitC / N8R2 обратите внимание на контактные площадки **5V / IN-OUT (5V Connection Pads)**, если используете пин `5V` или питание встроенного RGB-диода.
+
+Вариант А (прошивка из консоли ESPHome):
 ```bash
 cd firmware
 cp secrets.example.yaml secrets.yaml
