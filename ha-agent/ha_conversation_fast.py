@@ -4239,7 +4239,12 @@ class OllamaConversationEntity(
                 continue_conversation=False,
             )
 
-        async def _make_fast_result(raw_text: str, cont: bool | None = None) -> conversation.ConversationResult:
+        async def _make_fast_result(
+            raw_text: str,
+            cont: bool | None = None,
+            route: str = "fast_skill",
+            llm_ms: int = 0,
+        ) -> conversation.ConversationResult:
             if is_whisper:
                 await _apply_whisper_volume_once(self.hass, mp_eid, sat_eid, target_vol=0.15)
             elif night_mode:
@@ -4262,6 +4267,19 @@ class OllamaConversationEntity(
                         "/memory/ingest",
                         {"user_text": norm_text, "assistant_text": speech_resp},
                         timeout_sec=3.0,
+                    )
+                )
+                self.hass.async_create_task(
+                    _post_jarvis_json(
+                        JARVIS_BRAIN_URL,
+                        "/internal/turn_telemetry",
+                        {
+                            "transcript": norm_text,
+                            "route": route,
+                            "llm_ms": llm_ms,
+                            "total_ms": int((time.time() - t_start) * 1000),
+                        },
+                        timeout_sec=2.0,
                     )
                 )
             return conversation.ConversationResult(
@@ -4491,6 +4509,7 @@ class OllamaConversationEntity(
                 snippets = await async_search_searxng(self.hass, search_q)
 
             # 3. Query Gemini (conversational mode if no web search needed, grounded if factual search)
+            t_gem0 = time.time()
             gemini_text = await async_query_gemini(
                 self.hass,
                 norm_text,
@@ -4503,7 +4522,7 @@ class OllamaConversationEntity(
                 brain_context=brain_ctx,
             )
             if gemini_text:
-                return await _make_fast_result(gemini_text)
+                return await _make_fast_result(gemini_text, route="gemini", llm_ms=int((time.time() - t_gem0) * 1000))
 
             # 4. Fallback: local SearXNG + local Ollama if Gemini is unreachable
             _LOGGER.warning("Gemini unavailable, falling back to local Ollama")
@@ -4532,6 +4551,7 @@ class OllamaConversationEntity(
             else:
                 user_input.extra_system_prompt = search_prompt
         else:
+            t_gem0 = time.time()
             gemini_ha_text = await async_query_gemini_with_ha_tools(
                 self.hass,
                 norm_text,
@@ -4541,7 +4561,7 @@ class OllamaConversationEntity(
                 brain_context=brain_ctx,
             )
             if gemini_ha_text:
-                return await _make_fast_result(gemini_ha_text)
+                return await _make_fast_result(gemini_ha_text, route="gemini_ha", llm_ms=int((time.time() - t_gem0) * 1000))
             if prof_ctx or mem_ctx:
                 combined_mem = "\n".join(x for x in (prof_ctx, mem_ctx) if x)
                 mem_note = f"\n\n[Долговременная память о пользователе]:\n{combined_mem}"
@@ -4585,6 +4605,19 @@ class OllamaConversationEntity(
                             "/memory/ingest",
                             {"user_text": norm_text, "assistant_text": sp},
                             timeout_sec=3.0,
+                        )
+                    )
+                    self.hass.async_create_task(
+                        _post_jarvis_json(
+                            JARVIS_BRAIN_URL,
+                            "/internal/turn_telemetry",
+                            {
+                                "transcript": norm_text,
+                                "route": "ollama",
+                                "llm_ms": int((t_after_llm - t_before_llm) * 1000),
+                                "total_ms": int((time.time() - t_start) * 1000),
+                            },
+                            timeout_sec=2.0,
                         )
                     )
             result.continue_conversation = follow_up_flag

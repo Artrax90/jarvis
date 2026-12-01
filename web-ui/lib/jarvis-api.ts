@@ -117,6 +117,9 @@ export type JarvisUiState = {
   guard?: GuardState
   routines?: VoiceRoutineItem[]
   liked_tracks?: { id: number; artist: string; title: string }[]
+  adaptive_wake?: AdaptiveWakeState
+  voice_profiles?: VoiceProfileItem[]
+  guest_guard?: boolean
   _mock?: boolean
 }
 
@@ -449,3 +452,77 @@ export const toggleRoutine = (id: number) =>
 
 export const deleteRoutine = (id: number) =>
   apiJson<{ ok: boolean; routines?: VoiceRoutineItem[] }>(`/api/routines/${id}`, { method: 'DELETE' })
+
+export type VoiceProfileItem = {
+  id: number
+  name: string
+  role: 'owner' | 'family' | 'guest'
+  samples_count: number
+  created_at: string
+}
+
+export type VoiceEventItem = {
+  id: number
+  ts: number
+  transcript: string
+  speaker_name: string
+  speaker_role: string
+  speaker_score: number | null
+  rms_dbfs: number | null
+  wake_cutoff: number | null
+  route: string
+  brain_ms: number
+  llm_ms: number
+  total_ms: number
+}
+
+export type AdaptiveWakeState = {
+  enabled: boolean
+  playing: boolean
+  active_cutoff: number
+  base_cutoff: number
+  music_cutoff: number
+}
+
+export type AnalyticsPayload = {
+  ok: boolean
+  events: VoiceEventItem[]
+  noise_history: { ts: number; db: number }[]
+  voice_profiles: VoiceProfileItem[]
+  guest_guard: boolean
+  speaker_match_threshold: number
+  last_sample: {
+    ready: boolean
+    age_sec: number | null
+    duration_sec: number
+    matched_speaker: string
+    matched_role: string
+    matched_score: number | null
+    rms_dbfs: number | null
+  }
+  adaptive_wake: AdaptiveWakeState
+}
+
+export const getAnalytics = () =>
+  apiJson<AnalyticsPayload>('/api/analytics', { method: 'GET', cache: 'no-store' })
+
+export const enrollVoiceProfile = (name: string, role: 'owner' | 'family' | 'guest') =>
+  apiJson<AnalyticsPayload & { error?: string }>('/api/voice-profiles/enroll', {
+    method: 'POST',
+    body: JSON.stringify({ name, role }),
+  })
+
+export const deleteVoiceProfile = (id: number) =>
+  apiJson<AnalyticsPayload>(`/api/voice-profiles/${id}`, { method: 'DELETE' })
+
+export const setVoiceConfig = (payload: { guest_guard?: boolean; speaker_match_threshold?: number }) =>
+  apiJson<AnalyticsPayload>('/api/voice-profiles/config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const setAdaptiveWake = (payload: { enabled?: boolean; base_cutoff?: number; music_cutoff?: number }) =>
+  apiJson<AnalyticsPayload>('/api/adaptive-wake', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })

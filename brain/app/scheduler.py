@@ -57,6 +57,14 @@ class JarvisScheduler:
         self._noise_hits: int = 0
         self._vacuum_busy: bool = False
         self._detected_noise_sensor: str = ""
+        self._last_noise_sample_ts: float = 0.0
+        self._last_adaptive_ts: float = 0.0
+        self._last_adaptive_cutoff: int | None = None
+        self._music_stopped_since: float = 0.0
+        self._wake_number_eid: str = ""
+        self._mass_mp_eid: str = ""
+        self.current_wake_cutoff: int = 78
+        self.is_music_playing: bool = False
         self.latest_noise_db: float | None = None
 
     def get_ha_url(self) -> str:
@@ -538,10 +546,37 @@ class JarvisScheduler:
                             msg = f"загрузка {kind} на сервере {round(val)} процентов"
                             await self._notify_butler_event("сервер", f"Предупреждение сервера: {msg}.", msg, now)
 
-            # 3b. Refresh vacuum state & ambient noise reading (actual alerting runs every 2s in _tick_guard)
+            # 3b. Refresh vacuum, adaptive entities, & ambient noise reading + 24h sample
             self._vacuum_busy = any(
                 str(s.get("entity_id", "")).startswith("vacuum.") and s.get("state") == "cleaning" for s in states
             )
+            wake_num = next(
+                (
+                    s for s in states
+                    if str(s.get("entity_id", "")).startswith("number.")
+                    and ("porog" in str(s.get("entity_id", "")) or "wake_cutoff" in str(s.get("entity_id", "")))
+                ),
+                None,
+            )
+            if wake_num:
+                self._wake_number_eid = str(wake_num["entity_id"])
+                try:
+                    self.current_wake_cutoff = round(float(wake_num["state"]))
+                except (TypeError, ValueError):
+                    pass
+            def_mp = self.get_default_media_player()
+            mass_st = next(
+                (
+                    s for s in states
+                    if str(s.get("entity_id", "")).startswith("media_player.")
+                    and s.get("entity_id") != def_mp
+                    and ((s.get("attributes") or {}).get("mass_player_type") is not None)
+                ),
+                None,
+            )
+            if mass_st:
+                self._mass_mp_eid = str(mass_st["entity_id"])
+
             noise_eid = self.get_noise_sensor()
             noise_st = next((s for s in states if s.get("entity_id") == noise_eid), None)
             if not noise_st:
@@ -561,7 +596,11 @@ class JarvisScheduler:
                     self._detected_noise_sensor = str(noise_st["entity_id"])
             if noise_st and noise_st.get("state") not in ("unavailable", "unknown", None):
                 try:
-                    self.latest_noise_db = round(float(noise_st["state"]), 1)
+                    ndb = round(float(noise_st["state"]), 1)
+                    self.latest_noise_db = ndb
+                    if (now_ts - self._last_noise_sample_ts) >= 40.0:
+                        self._last_noise_sample_ts = now_ts
+                        self.db.add_noise_sample(ndb, now_ts)
                 except (TypeError, ValueError):
                     pass
 
@@ -690,6 +729,46 @@ class JarvisScheduler:
         finally:
             self.is_alarm_ringing = False
 
+    async def _tick_adaptive_wake(self, now_ts: float) -> None:
+        if (now_ts - self._last_adaptive_ts) < 4.0:
+            return
+        self._last_adaptive_ts = now_ts
+        if not self._wake_number_eid:
+            return
+        reqs = [self._ha_get(f"/api/states/{self.get_default_media_player()}")]
+        if self._mass_mp_eid and self._mass_mp_eid != self.get_default_media_player():
+            reqs.append(self._ha_get(f"/api/states/{self._mass_mp_eid}"))
+        mp_states = await asyncio.gather(*reqs)
+        playing = any(isinstance(st, dict) and st.get("state") == "playing" for st in mp_states)
+        self.is_music_playing = playing
+        if self.db.get_setting("adaptive_wake_enabled", "1") != "1":
+            return
+        try:
+            base_cut = max(50, min(95, int(float(self.db.get_setting("wake_base_cutoff", "78") or 78))))
+            music_cut = max(50, min(90, int(float(self.db.get_setting("wake_music_cutoff", "68") or 68))))
+        except ValueError:
+            base_cut, music_cut = 78, 68
+
+        target: int | None = None
+        if playing:
+            self._music_stopped_since = 0.0
+            target = music_cut
+        else:
+            if self._music_stopped_since == 0.0:
+                self._music_stopped_since = now_ts
+            if (now_ts - self._music_stopped_since) >= 6.0:
+                target = base_cut
+
+        if target is not None and self._last_adaptive_cutoff != target:
+            res = await self._ha_post(
+                "/api/services/number/set_value",
+                {"entity_id": self._wake_number_eid, "value": target},
+            )
+            if res is not None:
+                self._last_adaptive_cutoff = target
+                self.current_wake_cutoff = target
+                _LOGGER.info("Adaptive wake threshold -> %d%% (music_playing=%s)", target, playing)
+
     async def _tick_guard(self, now_ts: float) -> None:
         if self.db.get_setting("guard_mode", "0") != "1":
             self._noise_hits = 0
@@ -811,6 +890,7 @@ class JarvisScheduler:
                 await self._tick_sleep_timer(now_ts)
                 await self._tick_focus(now, now_ts)
                 await self._tick_guard(now_ts)
+                await self._tick_adaptive_wake(now_ts)
                 await self.sync_quiet_wake(self.is_night_active(now))
                 if (now_ts - self._last_butler_ts) >= 20.0:
                     self._last_butler_ts = now_ts

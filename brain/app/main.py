@@ -57,6 +57,7 @@ from .features_ext import (
 )
 from .server_inspector import inspect_remote_server, parse_server_intent
 from .skills_engine import create_skill_from_prompt, delete_skill_file, match_and_execute_skill
+from .speaker_id import SpeakerIdentifier
 from .tg_gateway import JarvisTelegramGateway
 from .wyoming_tee import AudioStatsTracker, start_wyoming_tee
 
@@ -72,7 +73,8 @@ WYOMING_UPSTREAM_HOST = os.environ.get("WYOMING_UPSTREAM_HOST", "127.0.0.1")
 WYOMING_UPSTREAM_PORT = int(os.environ.get("WYOMING_UPSTREAM_PORT", "10305"))
 
 db = JarvisDB()
-tracker = AudioStatsTracker()
+speaker_id = SpeakerIdentifier()
+tracker = AudioStatsTracker(db=db, speaker_id=speaker_id)
 scheduler = JarvisScheduler(db)
 tg_gateway = JarvisTelegramGateway(scheduler)
 _tee_server = None
@@ -81,6 +83,7 @@ _tee_server = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _tee_server
+    speaker_id.start_background_warmup()
     scheduler.start()
     tg_gateway.start()
     asyncio.create_task(backfill_missing_embeddings(db))
@@ -136,6 +139,10 @@ class ProcessResponse(BaseModel):
     focus_mode: bool = False
     focus_rain: bool = False
     audio_rms_dbfs: float | None = None
+    speaker_name: str = ""
+    speaker_role: str = "unknown"
+    speaker_score: float | None = None
+    brain_latency_ms: int = 0
 
 
 STOP_FOLLOWUP_RE = re.compile(
@@ -838,6 +845,15 @@ async def ui_state() -> dict:
             "threshold_db": guard_thr,
             "noise_db": scheduler.latest_noise_db,
         },
+        "adaptive_wake": {
+            "enabled": db.get_setting("adaptive_wake_enabled", "1") == "1",
+            "playing": scheduler.is_music_playing,
+            "active_cutoff": scheduler.current_wake_cutoff,
+            "base_cutoff": int(float(db.get_setting("wake_base_cutoff", "78") or 78)),
+            "music_cutoff": int(float(db.get_setting("wake_music_cutoff", "68") or 68)),
+        },
+        "voice_profiles": db.list_voice_profiles(include_embedding=False),
+        "guest_guard": db.get_setting("guest_guard", "1") == "1",
         "modes": {
             "night_mode": scheduler.is_night_active(),
             "night_manual": db.get_setting("night_mode_manual", "0") == "1",
@@ -1048,6 +1064,123 @@ def api_toggle_routine(rid: int) -> dict:
 @app.delete("/api/routines/{rid}")
 def api_delete_routine(rid: int) -> dict:
     return {"ok": db.delete_routine(rid), "routines": db.list_routines()}
+
+
+class VoiceEnrollPayload(BaseModel):
+    name: str
+    role: str = "owner"
+
+
+class VoiceConfigPayload(BaseModel):
+    guest_guard: bool | None = None
+    speaker_match_threshold: float | None = None
+
+
+class AdaptiveWakePayload(BaseModel):
+    enabled: bool | None = None
+    base_cutoff: int | None = None
+    music_cutoff: int | None = None
+
+
+class TurnTelemetryPayload(BaseModel):
+    transcript: str
+    route: str = "llm"
+    llm_ms: int = 0
+    total_ms: int = 0
+
+
+def _build_analytics_payload() -> dict:
+    age_sec = round(time.time() - tracker.last_updated, 1) if tracker.last_updated else None
+    try:
+        thr = float(db.get_setting("speaker_match_threshold", "0.56") or 0.56)
+    except ValueError:
+        thr = 0.56
+    return {
+        "ok": True,
+        "events": db.list_voice_events(limit=50),
+        "noise_history": db.list_noise_samples(hours=24),
+        "voice_profiles": db.list_voice_profiles(include_embedding=False),
+        "guest_guard": db.get_setting("guest_guard", "1") == "1",
+        "speaker_match_threshold": thr,
+        "last_sample": {
+            "ready": bool(tracker.last_embedding),
+            "age_sec": age_sec,
+            "duration_sec": tracker.last_duration_sec,
+            "matched_speaker": tracker.last_speaker_name,
+            "matched_role": tracker.last_speaker_role,
+            "matched_score": tracker.last_speaker_score,
+            "rms_dbfs": round(tracker.last_rms_dbfs, 1) if tracker.last_updated else None,
+        },
+        "adaptive_wake": {
+            "enabled": db.get_setting("adaptive_wake_enabled", "1") == "1",
+            "playing": scheduler.is_music_playing,
+            "active_cutoff": scheduler.current_wake_cutoff,
+            "base_cutoff": int(float(db.get_setting("wake_base_cutoff", "78") or 78)),
+            "music_cutoff": int(float(db.get_setting("wake_music_cutoff", "68") or 68)),
+        },
+    }
+
+
+@app.get("/api/analytics")
+def api_get_analytics(request: Request) -> dict:
+    if not _is_pin_authenticated(request):
+        return JSONResponse({"ok": False, "error": "Требуется авторизация"}, status_code=401)
+    return _build_analytics_payload()
+
+
+@app.post("/api/voice-profiles/enroll")
+def api_enroll_voice(req: VoiceEnrollPayload, request: Request):
+    if not _is_pin_authenticated(request):
+        return JSONResponse({"ok": False, "error": "Требуется авторизация"}, status_code=401)
+    name = req.name.strip()
+    if not name:
+        return {"ok": False, "error": "Укажите имя"}
+    if not tracker.last_embedding:
+        return {"ok": False, "error": "Сначала скажите любую фразу колонке (от 0.5 сек), чтобы захватить образец голоса."}
+    prof = db.upsert_voice_profile(name, req.role, tracker.last_embedding)
+    tracker.last_speaker_name = prof["name"]
+    tracker.last_speaker_role = prof["role"]
+    tracker.last_speaker_score = 1.0
+    return {"ok": True, "profile": prof, **_build_analytics_payload()}
+
+
+@app.delete("/api/voice-profiles/{pid}")
+def api_delete_voice_profile(pid: int, request: Request):
+    if not _is_pin_authenticated(request):
+        return JSONResponse({"ok": False, "error": "Требуется авторизация"}, status_code=401)
+    return {"ok": db.delete_voice_profile(pid), **_build_analytics_payload()}
+
+
+@app.post("/api/voice-profiles/config")
+def api_voice_config(req: VoiceConfigPayload, request: Request):
+    if not _is_pin_authenticated(request):
+        return JSONResponse({"ok": False, "error": "Требуется авторизация"}, status_code=401)
+    if req.guest_guard is not None:
+        db.set_setting("guest_guard", "1" if req.guest_guard else "0")
+    if req.speaker_match_threshold is not None:
+        val = max(0.35, min(0.85, float(req.speaker_match_threshold)))
+        db.set_setting("speaker_match_threshold", str(round(val, 2)))
+    return _build_analytics_payload()
+
+
+@app.post("/api/adaptive-wake")
+def api_adaptive_wake(req: AdaptiveWakePayload, request: Request):
+    if not _is_pin_authenticated(request):
+        return JSONResponse({"ok": False, "error": "Требуется авторизация"}, status_code=401)
+    if req.enabled is not None:
+        db.set_setting("adaptive_wake_enabled", "1" if req.enabled else "0")
+    if req.base_cutoff is not None:
+        db.set_setting("wake_base_cutoff", str(max(50, min(95, int(req.base_cutoff)))))
+    if req.music_cutoff is not None:
+        db.set_setting("wake_music_cutoff", str(max(50, min(90, int(req.music_cutoff)))))
+    scheduler._last_adaptive_cutoff = None
+    return _build_analytics_payload()
+
+
+@app.post("/internal/turn_telemetry")
+def internal_turn_telemetry(req: TurnTelemetryPayload) -> dict:
+    db.update_latest_voice_event(req.transcript, req.route, req.llm_ms, req.total_ms)
+    return {"ok": True}
 
 
 @app.post("/internal/gemini")
@@ -1597,10 +1730,12 @@ def dismiss_alarm() -> dict:
 
 @app.post("/process", response_model=ProcessResponse)
 async def process_query(req: ProcessRequest) -> ProcessResponse:
+    t0 = time.monotonic()
     sat = req.satellite_entity or scheduler.get_default_satellite()
     mp = req.media_player_entity or scheduler.get_default_media_player()
     t_clean = req.text.lower().strip(" .!?")
     is_whisper, rms = _detect_whisper(t_clean, req.whisper_mode_enabled)
+    sp_name, sp_role, sp_score = await tracker.get_recent_speaker(max_age_sec=15.0)
     night_active = scheduler.is_night_active()
     cinema_active = scheduler.is_cinema_active()
     unread_notes = len(db.list_notes(only_unread=True))
@@ -1620,7 +1755,25 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         cinema_action: str | None = None,
         morning_briefing: bool = False,
         focus_rain: bool = False,
+        route: str | None = None,
     ) -> ProcessResponse:
+        brain_ms = int((time.monotonic() - t0) * 1000)
+        if req.text.strip() and not silent_close:
+            eff_route = route or ("brain" if handled else "ha_pending")
+            try:
+                db.add_voice_event(
+                    transcript=req.text.strip(),
+                    speaker_name=sp_name,
+                    speaker_role=sp_role,
+                    speaker_score=sp_score,
+                    rms_dbfs=rms,
+                    wake_cutoff=scheduler.current_wake_cutoff,
+                    route=eff_route,
+                    brain_ms=brain_ms,
+                    total_ms=brain_ms if handled else 0,
+                )
+            except Exception:
+                pass
         return ProcessResponse(
             handled=handled,
             speech=speech,
@@ -1639,6 +1792,10 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             focus_mode=scheduler.is_focus_active(),
             focus_rain=focus_rain,
             audio_rms_dbfs=rms,
+            speaker_name=sp_name,
+            speaker_role=sp_role,
+            speaker_score=sp_score,
+            brain_latency_ms=brain_ms,
         )
 
     # 1. Dismiss ringing alarm on stop words (trigger morning briefing if 05:00-11:59)
@@ -1673,6 +1830,38 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
     ))
     if _is_explicit_stop and not req.has_active_media:
         return _resp(handled=True, speech="", silent_close=True, cont=False)
+
+    # 2b. Speaker ID commands & Guest security gate
+    existing_voices = db.list_voice_profiles(include_embedding=False)
+    if re.search(r"\b(кто\s+(?:сейчас\s+)?говорит|узна[её]шь\s+(?:мой\s+)?голос|чей\s+это\s+голос)\b", t_clean):
+        if not existing_voices:
+            return _resp(
+                handled=True,
+                speech="Голосовые профили ещё не настроены. Скажите «запомни мой голос как» и ваше имя.",
+                cont=follow_up_active,
+            )
+        if sp_name and sp_role in ("owner", "family"):
+            pct = round((sp_score or 0.0) * 100)
+            return _resp(handled=True, speech=f"Это {sp_name}, уверенность {pct} процентов.", cont=follow_up_active)
+        return _resp(handled=True, speech="Голос не распознан в базе — определён как гость.", cont=follow_up_active)
+
+    enr_m = re.search(r"\bзапомни\s+(?:мой\s+)?голос(?:\s+как)?\s+([а-яa-z0-9_-]{2,25})", t_clean)
+    if enr_m:
+        if existing_voices and sp_role != "owner" and db.get_setting("guest_guard", "1") == "1":
+            return _resp(handled=True, speech="Добавлять новые голоса может только владелец.", route="guest_blocked", cont=False)
+        if not tracker.last_embedding:
+            return _resp(handled=True, speech="Не хватило длины фразы для снятия слепка голоса, повторите чуть длиннее.", cont=follow_up_active)
+        raw_name = enr_m.group(1).strip().capitalize()
+        role = "owner" if not existing_voices else ("guest" if "гост" in t_clean else "family")
+        prof = db.upsert_voice_profile(raw_name, role, tracker.last_embedding)
+        tracker.last_speaker_name = prof["name"]
+        tracker.last_speaker_role = prof["role"]
+        tracker.last_speaker_score = 1.0
+        return _resp(handled=True, speech=f"Запомнил голос: {prof['name']} (образцов: {prof['samples_count']}).", cont=follow_up_active)
+
+    if existing_voices and sp_role == "guest" and db.get_setting("guest_guard", "1") == "1":
+        if re.search(r"\b(сервер\w*|хост\w*|ssh|логин|пароль|(?:выключ|отключ|сним)\w*\s+охран\w*|удал\w*\s+(?:правил|рутин|навык|память))\b", t_clean):
+            return _resp(handled=True, speech="Извините, эта команда доступна только владельцу.", route="guest_blocked", cont=False)
 
     if req.is_follow_up:
         if STOP_FOLLOWUP_RE.match(t_clean) and not req.has_active_media:
@@ -1817,9 +2006,14 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
     if sk_exec is not None:
         return _resp(handled=True, speech=sk_exec[0], cont=follow_up_active)
 
-    # 6. Return context (User Profile + Hybrid Semantic RAG + Cross-session recent turns)
+    # 6. Return context (User Profile + Speaker ID + Hybrid Semantic RAG + Cross-session recent turns)
     prof_rows = db.list_profile()
-    prof_ctx = "\n".join(f"- {p['key_name']}: {p['value_text']}" for p in prof_rows) if prof_rows else ""
+    prof_lines = [f"- {p['key_name']}: {p['value_text']}" for p in prof_rows] if prof_rows else []
+    if sp_name and sp_role in ("owner", "family"):
+        prof_lines.insert(0, f"- Текущий собеседник по голосу: {sp_name} ({sp_role})")
+    elif sp_role == "guest" and existing_voices:
+        prof_lines.insert(0, "- Текущий собеседник по голосу: Гость (не владелец)")
+    prof_ctx = "\n".join(prof_lines)
 
     all_mems = db.list_memories()
     q_emb: list[float] | None = None

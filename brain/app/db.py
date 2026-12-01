@@ -236,6 +236,45 @@ class JarvisDB:
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS voice_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    role TEXT NOT NULL DEFAULT 'owner',
+                    embedding_json TEXT NOT NULL,
+                    samples_count INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS voice_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    transcript TEXT NOT NULL DEFAULT '',
+                    speaker_name TEXT NOT NULL DEFAULT '',
+                    speaker_role TEXT NOT NULL DEFAULT 'unknown',
+                    speaker_score REAL,
+                    rms_dbfs REAL,
+                    wake_cutoff INTEGER,
+                    route TEXT NOT NULL DEFAULT 'brain',
+                    brain_ms INTEGER NOT NULL DEFAULT 0,
+                    llm_ms INTEGER NOT NULL DEFAULT 0,
+                    total_ms INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS noise_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    db REAL NOT NULL
+                )
+                """
+            )
             self._conn.commit()
 
     # --- Alarms ---
@@ -1178,3 +1217,136 @@ class JarvisDB:
             cur = self._conn.execute("DELETE FROM voice_routines WHERE id = ?", (rid,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    # --- Speaker Voice Profiles (Speaker ID) ---
+    def upsert_voice_profile(self, name: str, role: str, embedding: list[float]) -> dict:
+        clean_name = name.strip()[:40]
+        clean_role = role if role in ("owner", "family", "guest") else "family"
+        now_str = datetime.now().isoformat(timespec="seconds")
+        with self._lock:
+            existing = self._conn.execute("SELECT * FROM voice_profiles WHERE lower(name) = lower(?)", (clean_name,)).fetchone()
+            if existing:
+                old_emb = json.loads(existing["embedding_json"])
+                cnt = int(existing["samples_count"] or 1)
+                merged = [((old_emb[i] * cnt) + embedding[i]) / (cnt + 1) for i in range(min(len(old_emb), len(embedding)))]
+                norm = sum(x * x for x in merged) ** 0.5 or 1.0
+                merged = [round(x / norm, 6) for x in merged]
+                self._conn.execute(
+                    "UPDATE voice_profiles SET role = ?, embedding_json = ?, samples_count = ? WHERE id = ?",
+                    (clean_role, json.dumps(merged), cnt + 1, existing["id"]),
+                )
+                self._conn.commit()
+                row = self._conn.execute("SELECT id, name, role, samples_count, created_at FROM voice_profiles WHERE id = ?", (existing["id"],)).fetchone()
+                return dict(row)
+            norm = sum(x * x for x in embedding) ** 0.5 or 1.0
+            unit = [round(x / norm, 6) for x in embedding]
+            cur = self._conn.execute(
+                "INSERT INTO voice_profiles (name, role, embedding_json, samples_count, created_at) VALUES (?, ?, ?, 1, ?)",
+                (clean_name, clean_role, json.dumps(unit), now_str),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT id, name, role, samples_count, created_at FROM voice_profiles WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def list_voice_profiles(self, include_embedding: bool = False) -> list[dict]:
+        cols = "id, name, role, samples_count, created_at" + (", embedding_json" if include_embedding else "")
+        with self._lock:
+            rows = self._conn.execute(f"SELECT {cols} FROM voice_profiles ORDER BY id ASC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                if include_embedding:
+                    d["embedding"] = json.loads(d.pop("embedding_json") or "[]")
+                out.append(d)
+            return out
+
+    def delete_voice_profile(self, pid: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM voice_profiles WHERE id = ?", (pid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # --- Live Voice Analytics & 24h Noise History ---
+    def add_voice_event(
+        self,
+        transcript: str,
+        speaker_name: str = "",
+        speaker_role: str = "unknown",
+        speaker_score: float | None = None,
+        rms_dbfs: float | None = None,
+        wake_cutoff: int | None = None,
+        route: str = "brain",
+        brain_ms: int = 0,
+        llm_ms: int = 0,
+        total_ms: int = 0,
+    ) -> int:
+        now_ts = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO voice_events (ts, transcript, speaker_name, speaker_role, speaker_score, rms_dbfs, wake_cutoff, route, brain_ms, llm_ms, total_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_ts,
+                    transcript[:240],
+                    speaker_name,
+                    speaker_role,
+                    round(speaker_score, 3) if speaker_score is not None else None,
+                    round(rms_dbfs, 1) if rms_dbfs is not None else None,
+                    wake_cutoff,
+                    route,
+                    int(brain_ms),
+                    int(llm_ms),
+                    int(total_ms),
+                ),
+            )
+            self._conn.execute("DELETE FROM voice_events WHERE id NOT IN (SELECT id FROM voice_events ORDER BY id DESC LIMIT 120)")
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def update_latest_voice_event(self, transcript: str, route: str, llm_ms: int, total_ms: int) -> None:
+        clean = transcript.strip().lower()[:240]
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, transcript FROM voice_events WHERE ts >= ? ORDER BY id DESC LIMIT 3",
+                (time.time() - 30.0,),
+            ).fetchall()
+            target_id = None
+            for r in row:
+                if r["transcript"].strip().lower() == clean:
+                    target_id = r["id"]
+                    break
+            if target_id is None and row:
+                target_id = row[0]["id"]
+            if target_id is not None:
+                self._conn.execute(
+                    "UPDATE voice_events SET route = ?, llm_ms = ?, total_ms = ? WHERE id = ?",
+                    (route[:32], int(llm_ms), int(total_ms), target_id),
+                )
+                self._conn.commit()
+
+    def list_voice_events(self, limit: int = 40) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM voice_events ORDER BY id DESC LIMIT ?",
+                (max(1, min(120, int(limit))),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def add_noise_sample(self, db_val: float, ts: float | None = None) -> None:
+        now_ts = ts or time.time()
+        cutoff = now_ts - 86400.0
+        with self._lock:
+            self._conn.execute("INSERT INTO noise_samples (ts, db) VALUES (?, ?)", (now_ts, round(float(db_val), 1)))
+            self._conn.execute("DELETE FROM noise_samples WHERE ts < ?", (cutoff,))
+            self._conn.commit()
+
+    def list_noise_samples(self, hours: int = 24) -> list[dict]:
+        since = time.time() - max(1, min(24, hours)) * 3600.0
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, db FROM noise_samples WHERE ts >= ? ORDER BY ts ASC",
+                (since,),
+            ).fetchall()
+            return [dict(r) for r in rows]

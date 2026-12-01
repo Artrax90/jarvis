@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlarmClock,
+  BarChart3,
   Brain,
   Check,
   ChevronDown,
@@ -44,6 +45,8 @@ import {
   Sun,
   ThumbsDown,
   Trash2,
+  UserCheck,
+  Users,
   Volume2,
   Wifi,
   X,
@@ -66,8 +69,11 @@ import {
   deleteRoutine,
   deleteScheduledAction,
   deleteSkill,
+  deleteVoiceProfile,
   detectTelegramChatId,
+  enrollVoiceProfile,
   flushDndBuffer,
+  getAnalytics,
   getAuthStatus,
   getFlashInfo,
   getManagedServers,
@@ -81,8 +87,10 @@ import {
   saveManagedServer,
   saveSettings,
   sendTelegramTest,
+  setAdaptiveWake,
   setGuardConfig,
   setModes,
+  setVoiceConfig,
   synthesizeTtsPreview,
   testHaConnection,
   testLlmConnection,
@@ -91,6 +99,7 @@ import {
   toggleRoutine,
   toggleSkill,
   upsertProfile,
+  type AnalyticsPayload,
   type FlashInfo,
   type HaSyncResult,
   type JarvisSettings,
@@ -99,11 +108,12 @@ import {
 } from '@/lib/jarvis-api'
 
 type Language = 'EN' | 'RU'
-type View = 'dashboard' | 'settings' | 'flasher'
+type View = 'dashboard' | 'analytics' | 'settings' | 'flasher'
 
 const labels = {
   EN: {
     dashboard: 'Dashboard',
+    analytics: 'Live analytics',
     settings: 'Setup & settings',
     flasher: 'Speaker flasher',
     overview: 'SYSTEM OVERVIEW',
@@ -155,6 +165,7 @@ const labels = {
   },
   RU: {
     dashboard: 'Панель управления',
+    analytics: 'Аналитика и голос',
     settings: 'Настройка',
     flasher: 'Прошивка колонки',
     overview: 'ОБЗОР СИСТЕМЫ',
@@ -375,6 +386,10 @@ export default function JarvisControlPanel() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const [routineText, setRoutineText] = useState('')
   const [routineBusy, setRoutineBusy] = useState(false)
+  const [analytics, setAnalytics] = useState<AnalyticsPayload | null>(null)
+  const [enrollName, setEnrollName] = useState('')
+  const [enrollRole, setEnrollRole] = useState<'owner' | 'family' | 'guest'>('owner')
+  const [enrollBusy, setEnrollBusy] = useState(false)
 
   // Settings diagnostics
   const [step, setStep] = useState(0)
@@ -460,6 +475,24 @@ export default function JarvisControlPanel() {
     }, 15000)
     return () => window.clearInterval(id)
   }, [loadAll])
+
+  const loadAnalytics = useCallback(async () => {
+    try {
+      const data = await getAnalytics()
+      if (data.ok) setAnalytics(data)
+    } catch {
+      // Ignore if auth locked or offline
+    }
+  }, [])
+
+  useEffect(() => {
+    if (view !== 'analytics') return
+    void loadAnalytics()
+    const id = window.setInterval(() => {
+      void loadAnalytics()
+    }, 4000)
+    return () => window.clearInterval(id)
+  }, [view, loadAnalytics])
 
   const handlePinUnlock = async () => {
     setPinError('')
@@ -981,6 +1014,7 @@ export default function JarvisControlPanel() {
 
   const navItems: [View, typeof Activity, string][] = [
     ['dashboard', Activity, t.dashboard],
+    ['analytics', BarChart3, t.analytics],
     ['settings', Settings2, t.settings],
     ['flasher', Radio, t.flasher],
   ]
@@ -1127,7 +1161,15 @@ export default function JarvisControlPanel() {
             <div className="breadcrumb">
               <span>J.A.R.V.I.S.</span>
               <ChevronRight size={13} />
-              <strong>{view === 'dashboard' ? t.dashboard : view === 'settings' ? t.settings : t.flasher}</strong>
+              <strong>
+                {view === 'dashboard'
+                  ? t.dashboard
+                  : view === 'analytics'
+                    ? t.analytics
+                    : view === 'settings'
+                      ? t.settings
+                      : t.flasher}
+              </strong>
             </div>
           </div>
           <div className="topbar-right">
@@ -1824,6 +1866,336 @@ export default function JarvisControlPanel() {
                 <button onClick={() => setView('settings')}>
                   {lang === 'RU' ? 'Параметры подключений' : 'Connection details'} <ChevronRight size={13} />
                 </button>
+              </div>
+            </>
+          )}
+
+          {view === 'analytics' && (
+            <>
+              <div className="page-heading subpage-heading">
+                <div>
+                  <div className="eyebrow">REAL-TIME TELEMETRY · SPEAKER ID · ADAPTIVE WAKE</div>
+                  <h1>{t.analytics}</h1>
+                  <p>
+                    {lang === 'RU'
+                      ? 'Идентификация голоса, авто-адаптация порога под музыку, график шума за 24 ч и живая лента задержек.'
+                      : 'Voice identification, adaptive music threshold, 24h noise floor and live latency feed.'}
+                  </p>
+                </div>
+                <button className="refresh-button" onClick={() => void loadAnalytics()}>
+                  <RefreshCw size={14} />
+                  {t.refresh}
+                </button>
+              </div>
+
+              <div className="dashboard-grid">
+                <Panel
+                  title={lang === 'RU' ? 'Распознавание голоса (Speaker ID)' : 'Voice Recognition (Speaker ID)'}
+                  icon={UserCheck}
+                  action={
+                    <span style={{ fontSize: 12.5, color: '#86868b', fontWeight: 500 }}>
+                      {(analytics?.voice_profiles ?? []).length} {lang === 'RU' ? 'проф.' : 'profiles'}
+                    </span>
+                  }
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 12,
+                        background: 'rgba(0, 113, 227, 0.06)',
+                        fontSize: 13.5,
+                        color: '#1d1d1f',
+                      }}
+                    >
+                      {analytics?.last_sample?.ready ? (
+                        <>
+                          <strong>{lang === 'RU' ? 'Последняя фраза готова:' : 'Latest phrase ready:'}</strong>{' '}
+                          {analytics.last_sample.duration_sec}s
+                          {analytics.last_sample.rms_dbfs !== null ? ` · ${analytics.last_sample.rms_dbfs} dBFS` : ''}
+                          {analytics.last_sample.matched_speaker
+                            ? ` · ${analytics.last_sample.matched_speaker} (${Math.round((analytics.last_sample.matched_score ?? 0) * 100)}%)`
+                            : ''}
+                        </>
+                      ) : (
+                        <span style={{ color: '#6e6e73' }}>
+                          {lang === 'RU'
+                            ? 'Скажите любую фразу колонке (≥ 0.5 сек), чтобы захватить образец голоса.'
+                            : 'Speak any phrase (≥ 0.5s) to capture a voice sample.'}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="skill-prompt" style={{ marginBottom: 0 }}>
+                      <input
+                        placeholder={lang === 'RU' ? 'Имя (напр. Сергей)' : 'Name'}
+                        value={enrollName}
+                        onChange={(e) => setEnrollName(e.target.value)}
+                      />
+                      <select
+                        value={enrollRole}
+                        onChange={(e) => setEnrollRole(e.target.value as 'owner' | 'family' | 'guest')}
+                        style={{
+                          border: '1px solid rgba(0,0,0,0.1)',
+                          borderRadius: 10,
+                          padding: '0 8px',
+                          background: '#fff',
+                          fontSize: 13.5,
+                        }}
+                      >
+                        <option value="owner">{lang === 'RU' ? 'Владелец' : 'Owner'}</option>
+                        <option value="family">{lang === 'RU' ? 'Семья' : 'Family'}</option>
+                        <option value="guest">{lang === 'RU' ? 'Гость' : 'Guest'}</option>
+                      </select>
+                      <button
+                        disabled={enrollBusy || !enrollName.trim()}
+                        onClick={async () => {
+                          setEnrollBusy(true)
+                          try {
+                            const res = await enrollVoiceProfile(enrollName.trim(), enrollRole)
+                            if (res.ok) {
+                              setAnalytics(res)
+                              setEnrollName('')
+                              notify(lang === 'RU' ? 'Голосовой профиль сохранён' : 'Voice profile saved')
+                            } else {
+                              notify(res.error || 'Enroll failed')
+                            }
+                          } finally {
+                            setEnrollBusy(false)
+                          }
+                        }}
+                      >
+                        <Plus size={13} />
+                        {lang === 'RU' ? 'Запомнить' : 'Enroll'}
+                      </button>
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13.5 }}>
+                      <span>{lang === 'RU' ? 'Ограничивать SSH и охрану для гостей' : 'Restrict sensitive commands for guests'}</span>
+                      <Toggle
+                        checked={analytics?.guest_guard ?? true}
+                        label="Toggle guest guard"
+                        onChange={() =>
+                          void setVoiceConfig({ guest_guard: !(analytics?.guest_guard ?? true) }).then((r) => {
+                            if (r.ok) setAnalytics(r)
+                          })
+                        }
+                      />
+                    </div>
+
+                    {(analytics?.voice_profiles ?? []).map((vp) => (
+                      <div className="skill-row" key={vp.id}>
+                        <span className="skill-glyph">
+                          <Users size={15} />
+                        </span>
+                        <div>
+                          <strong>{vp.name}</strong>
+                          <small>
+                            {vp.role === 'owner' ? 'Владелец' : vp.role === 'family' ? 'Семья' : 'Гость'} · образцов: {vp.samples_count}
+                          </small>
+                        </div>
+                        <button
+                          className="remove-skill"
+                          aria-label="Delete voice profile"
+                          onClick={() =>
+                            void deleteVoiceProfile(vp.id).then((r) => {
+                              if (r.ok) setAnalytics(r)
+                            })
+                          }
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </Panel>
+
+                <Panel
+                  title={lang === 'RU' ? 'Адаптивный порог под музыку' : 'Adaptive Wake Threshold'}
+                  icon={Gauge}
+                  action={
+                    <span
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        color: analytics?.adaptive_wake?.playing ? '#0071e3' : '#86868b',
+                      }}
+                    >
+                      {analytics?.adaptive_wake?.playing ? 'MUSIC ON' : 'QUIET'} · {analytics?.adaptive_wake?.active_cutoff ?? 78}%
+                    </span>
+                  }
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 14 }}>
+                      <span>
+                        {lang === 'RU'
+                          ? 'Автоматически повышать чуткость при игре музыки'
+                          : 'Auto-boost sensitivity while music plays'}
+                      </span>
+                      <Toggle
+                        checked={analytics?.adaptive_wake?.enabled ?? true}
+                        label="Toggle adaptive wake"
+                        onChange={() =>
+                          void setAdaptiveWake({ enabled: !(analytics?.adaptive_wake?.enabled ?? true) }).then((r) => {
+                            if (r.ok) setAnalytics(r)
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <span style={{ fontSize: 13.5, width: 145, color: '#6e6e73' }}>
+                        {lang === 'RU' ? 'В тишине:' : 'Quiet baseline:'}{' '}
+                        <b>{analytics?.adaptive_wake?.base_cutoff ?? 78}%</b>
+                      </span>
+                      <input
+                        type="range"
+                        min={55}
+                        max={92}
+                        value={analytics?.adaptive_wake?.base_cutoff ?? 78}
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          setAnalytics((prev) =>
+                            prev ? { ...prev, adaptive_wake: { ...prev.adaptive_wake, base_cutoff: v } } : prev,
+                          )
+                        }}
+                        onMouseUp={(e) =>
+                          void setAdaptiveWake({ base_cutoff: Number((e.target as HTMLInputElement).value) }).then((r) => {
+                            if (r.ok) setAnalytics(r)
+                          })
+                        }
+                        style={{ flex: 1, accentColor: '#0071e3' }}
+                      />
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <span style={{ fontSize: 13.5, width: 145, color: '#6e6e73' }}>
+                        {lang === 'RU' ? 'При музыке:' : 'During music:'}{' '}
+                        <b>{analytics?.adaptive_wake?.music_cutoff ?? 68}%</b>
+                      </span>
+                      <input
+                        type="range"
+                        min={50}
+                        max={88}
+                        value={analytics?.adaptive_wake?.music_cutoff ?? 68}
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          setAnalytics((prev) =>
+                            prev ? { ...prev, adaptive_wake: { ...prev.adaptive_wake, music_cutoff: v } } : prev,
+                          )
+                        }}
+                        onMouseUp={(e) =>
+                          void setAdaptiveWake({ music_cutoff: Number((e.target as HTMLInputElement).value) }).then((r) => {
+                            if (r.ok) setAnalytics(r)
+                          })
+                        }
+                        style={{ flex: 1, accentColor: '#34c759' }}
+                      />
+                    </div>
+
+                    <p style={{ margin: 0, fontSize: 13, color: '#86868b', lineHeight: 1.45 }}>
+                      {lang === 'RU'
+                        ? 'Во время воспроизведения музыки порог снижается (колонке проще услышать «Джарвис»), а через 6 сек после паузы возвращается обратно.'
+                        : 'Lowers threshold while music plays so wake word triggers easily, and restores 6s after pause.'}
+                    </p>
+                  </div>
+                </Panel>
+
+                <Panel
+                  title={lang === 'RU' ? 'Уровень шума в комнате (24 ч)' : 'Room Noise Floor (24h)'}
+                  icon={Volume2}
+                  action={
+                    <span style={{ fontSize: 12.5, color: '#86868b' }}>
+                      {state.guard?.noise_db !== null && state.guard?.noise_db !== undefined ? `${state.guard.noise_db} dBFS` : '—'}
+                    </span>
+                  }
+                >
+                  {(() => {
+                    const pts = analytics?.noise_history ?? []
+                    const thr = state.guard?.threshold_db ?? -38
+                    const minDb = -80
+                    const maxDb = -10
+                    const mapY = (db: number) => 136 - ((Math.max(minDb, Math.min(maxDb, db)) - minDb) / (maxDb - minDb)) * 116
+                    if (pts.length < 2) {
+                      return (
+                        <p style={{ color: '#86868b', fontSize: 13.5, margin: 0 }}>
+                          {lang === 'RU'
+                            ? 'Накапливаем замеры датчика шума (обновление каждые ~40 сек)…'
+                            : 'Collecting noise samples…'}
+                        </p>
+                      )
+                    }
+                    const poly = pts
+                      .map((p, idx) => `${((idx / (pts.length - 1)) * 580 + 10).toFixed(1)},${mapY(p.db).toFixed(1)}`)
+                      .join(' ')
+                    const thrY = mapY(thr)
+                    const maxSeen = Math.max(...pts.map((p) => p.db))
+                    const minSeen = Math.min(...pts.map((p) => p.db))
+                    return (
+                      <div>
+                        <svg viewBox="0 0 600 150" style={{ width: '100%', height: 150, display: 'block' }}>
+                          <line x1="10" y1={thrY} x2="590" y2={thrY} stroke="#ff3b30" strokeDasharray="4 4" strokeWidth="1.2" />
+                          <text x="14" y={Math.max(12, thrY - 4)} fill="#ff3b30" fontSize="11">
+                            Охрана ({thr} dB)
+                          </text>
+                          <polyline fill="none" stroke="#0071e3" strokeWidth="2" points={poly} />
+                        </svg>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, color: '#86868b', marginTop: 4 }}>
+                          <span>Мин: {minSeen.toFixed(1)} dBFS</span>
+                          <span>Точек за 24ч: {pts.length}</span>
+                          <span>Макс: {maxSeen.toFixed(1)} dBFS</span>
+                        </div>
+                      </div>
+                    )
+                  })()}
+                </Panel>
+
+                <Panel
+                  title={lang === 'RU' ? 'Живая лента диалогов и задержек' : 'Live Voice Feed & Latency'}
+                  icon={Activity}
+                  action={<span style={{ fontSize: 12.5, color: '#86868b' }}>live · 4s</span>}
+                >
+                  {(analytics?.events ?? []).length === 0 ? (
+                    <p style={{ color: '#86868b', fontSize: 13.5, margin: 0 }}>
+                      {lang === 'RU' ? 'Пока нет зафиксированных голосовых запросов.' : 'No voice events recorded yet.'}
+                    </p>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 340, overflowY: 'auto' }}>
+                      {(analytics?.events ?? []).slice(0, 25).map((ev) => (
+                        <div
+                          key={ev.id}
+                          style={{
+                            padding: '9px 12px',
+                            borderRadius: 10,
+                            background: 'rgba(0,0,0,0.03)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 4,
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
+                            <span style={{ color: '#6e6e73', fontWeight: 500 }}>
+                              {formatTurnTime(ev.ts, lang)} ·{' '}
+                              <strong style={{ color: ev.speaker_role === 'guest' ? '#ff9500' : '#0071e3' }}>
+                                {ev.speaker_name || (lang === 'RU' ? 'Не распознан' : 'Unknown')}
+                              </strong>
+                              {ev.speaker_score !== null ? ` (${Math.round(ev.speaker_score * 100)}%)` : ''}
+                            </span>
+                            <span style={{ color: '#86868b' }}>
+                              {ev.route} · Brain {ev.brain_ms}ms{ev.llm_ms > 0 ? ` · LLM ${ev.llm_ms}ms` : ''}
+                              {ev.total_ms > 0 ? ` · Σ ${ev.total_ms}ms` : ''}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 14, color: '#1d1d1f' }}>{ev.transcript}</div>
+                          <div style={{ fontSize: 12, color: '#86868b' }}>
+                            {ev.rms_dbfs !== null ? `RMS: ${ev.rms_dbfs} dBFS` : 'RMS: —'}
+                            {ev.wake_cutoff !== null ? ` · Wake порог: ${ev.wake_cutoff}%` : ''}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </Panel>
               </div>
             </>
           )}
