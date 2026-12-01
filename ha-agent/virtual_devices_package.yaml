@@ -1,0 +1,253 @@
+input_boolean:
+  v_fan_zal:
+    name: "Вентилятор в зале (питание)"
+    icon: mdi:fan
+  v_warm_floor_spalnia:
+    name: "Тёплый пол в спальне (нагрев)"
+    icon: mdi:heating-coil
+  v_tv_muted:
+    name: "Звук телевизора выключен"
+    initial: false
+    icon: mdi:volume-off
+
+input_number:
+  v_curtain_zal:
+    name: "Шторы в зале (позиция)"
+    min: 0
+    max: 100
+    step: 5
+    initial: 100
+    unit_of_measurement: "%"
+  v_curtain_spalnia:
+    name: "Шторы в спальне (позиция)"
+    min: 0
+    max: 100
+    step: 5
+    initial: 100
+    unit_of_measurement: "%"
+  v_fan_zal_pct:
+    name: "Скорость вентилятора"
+    min: 0
+    max: 100
+    step: 10
+    initial: 50
+    unit_of_measurement: "%"
+  v_tv_volume:
+    name: "Громкость виртуального ТВ"
+    min: 0
+    max: 100
+    step: 5
+    initial: 30
+    unit_of_measurement: "%"
+  v_target_humidity:
+    name: "Целевая влажность"
+    min: 30
+    max: 80
+    step: 5
+    initial: 50
+    unit_of_measurement: "%"
+
+input_select:
+  v_fan_zal_preset:
+    name: "Режим вентилятора"
+    options:
+      - "Авто"
+      - "Тихий"
+      - "Турбо"
+    initial: "Авто"
+  v_tv_source:
+    name: "Источник виртуального ТВ"
+    options:
+      - "YouTube"
+      - "Кинопоиск"
+      - "HDMI 1"
+      - "ТВ-каналы"
+    initial: "YouTube"
+
+template:
+  - sensor:
+      - name: "Температура в зале"
+        unique_id: virtual_temp_zal
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ 24.5 }}"
+      - name: "Температура в спальне"
+        unique_id: virtual_temp_spalnia
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state: "{{ 21.5 }}"
+      - name: "Влажность в зале"
+        unique_id: virtual_hum_zal
+        unit_of_measurement: "%"
+        device_class: humidity
+        state: "{{ 46 }}"
+      - name: "virtual_tv_vol_frac"
+        unique_id: virtual_tv_vol_frac
+        state: "{{ ((states('input_number.v_tv_volume') | float(30)) / 100.0) | round(2) }}"
+
+  - cover:
+      - name: "Шторы в зале"
+        unique_id: virtual_shtory_zal
+        device_class: curtain
+        position: "{{ states('input_number.v_curtain_zal') | int(100) }}"
+        open_cover:
+          action: input_number.set_value
+          target:
+            entity_id: input_number.v_curtain_zal
+          data:
+            value: 100
+        close_cover:
+          action: input_number.set_value
+          target:
+            entity_id: input_number.v_curtain_zal
+          data:
+            value: 0
+        set_cover_position:
+          action: input_number.set_value
+          target:
+            entity_id: input_number.v_curtain_zal
+          data:
+            value: "{{ position | int }}"
+
+      - name: "Шторы в спальне"
+        unique_id: virtual_shtory_spalnia
+        device_class: curtain
+        position: "{{ states('input_number.v_curtain_spalnia') | int(100) }}"
+        open_cover:
+          action: input_number.set_value
+          target:
+            entity_id: input_number.v_curtain_spalnia
+          data:
+            value: 100
+        close_cover:
+          action: input_number.set_value
+          target:
+            entity_id: input_number.v_curtain_spalnia
+          data:
+            value: 0
+        set_cover_position:
+          action: input_number.set_value
+          target:
+            entity_id: input_number.v_curtain_spalnia
+          data:
+            value: "{{ position | int }}"
+
+  - fan:
+      - name: "Вентилятор в зале"
+        unique_id: virtual_fan_zal
+        state: "{{ is_state('input_boolean.v_fan_zal', 'on') }}"
+        percentage: "{{ states('input_number.v_fan_zal_pct') | int(50) }}"
+        preset_mode: "{{ states('input_select.v_fan_zal_preset') }}"
+        preset_modes:
+          - "Авто"
+          - "Тихий"
+          - "Турбо"
+        turn_on:
+          action: input_boolean.turn_on
+          target:
+            entity_id: input_boolean.v_fan_zal
+        turn_off:
+          action: input_boolean.turn_off
+          target:
+            entity_id: input_boolean.v_fan_zal
+        set_percentage:
+          - action: input_number.set_value
+            target:
+              entity_id: input_number.v_fan_zal_pct
+            data:
+              value: "{{ percentage | int }}"
+          - action: "{{ 'input_boolean.turn_on' if (percentage | int) > 0 else 'input_boolean.turn_off' }}"
+            target:
+              entity_id: input_boolean.v_fan_zal
+        set_preset_mode:
+          - action: input_select.select_option
+            target:
+              entity_id: input_select.v_fan_zal_preset
+            data:
+              option: "{{ preset_mode }}"
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.v_fan_zal
+
+climate:
+  - platform: generic_thermostat
+    name: "Кондиционер в зале"
+    unique_id: virtual_climate_zal
+    heater: input_boolean.virtual_konditsioner
+    target_sensor: sensor.temperatura_v_zale
+    ac_mode: true
+    min_temp: 16
+    max_temp: 30
+    target_temp: 22
+    precision: 0.5
+  - platform: generic_thermostat
+    name: "Тёплый пол в спальне"
+    unique_id: virtual_climate_floor
+    heater: input_boolean.v_warm_floor_spalnia
+    target_sensor: sensor.temperatura_v_spalne
+    ac_mode: false
+    min_temp: 18
+    max_temp: 35
+    target_temp: 25
+    precision: 0.5
+
+script:
+  virtual_tv_mute_set:
+    alias: "Виртуальный ТВ Mute"
+    mode: single
+    sequence:
+      - action: "{{ 'input_boolean.turn_on' if muted else 'input_boolean.turn_off' }}"
+        target:
+          entity_id: input_boolean.v_tv_muted
+  virtual_tv_vol_set:
+    alias: "Виртуальный ТВ Громкость"
+    mode: single
+    sequence:
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.v_tv_volume
+        data:
+          value: "{{ ((volume | float(0.3)) * 100) | round(0) | int }}"
+
+media_player:
+  - platform: universal
+    name: "Виртуальный телевизор"
+    unique_id: virtual_tv_mp
+    device_class: tv
+    state_template: "{{ 'playing' if is_state('input_boolean.virtual_televizor', 'on') else 'standby' }}"
+    attributes:
+      is_volume_muted: input_boolean.v_tv_muted
+      volume_level: sensor.virtual_tv_vol_frac
+      source: input_select.v_tv_source
+      source_list: input_select.v_tv_source|options
+    commands:
+      turn_on:
+        action: input_boolean.turn_on
+        target:
+          entity_id: input_boolean.virtual_televizor
+      turn_off:
+        action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.virtual_televizor
+      volume_up:
+        action: input_number.increment
+        target:
+          entity_id: input_number.v_tv_volume
+      volume_down:
+        action: input_number.decrement
+        target:
+          entity_id: input_number.v_tv_volume
+      volume_set:
+        action: script.virtual_tv_vol_set
+        data:
+          volume: "{{ volume_level }}"
+      volume_mute:
+        action: script.virtual_tv_mute_set
+        data:
+          muted: "{{ is_volume_muted }}"
+      select_source:
+        action: input_select.select_option
+        target:
+          entity_id: input_select.v_tv_source
+        data:
+          option: "{{ source }}"

@@ -1,0 +1,163 @@
+services:
+  jarvis-brain:
+    build:
+      context: .
+      dockerfile: brain/Dockerfile
+    container_name: jarvis-brain
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./brain/data:/data
+      - ./brain/firmware:/app/firmware
+    environment:
+      - TZ=Europe/Moscow
+      - DB_PATH=/data/jarvis.db
+      - WYOMING_LISTEN_PORT=10306
+      - WYOMING_UPSTREAM_HOST=127.0.0.1
+      - WYOMING_UPSTREAM_PORT=10305
+      - WHISPER_THRESHOLD_DBFS=-40.0
+    depends_on:
+      - wyoming-gigaam
+      - tts-gateway
+
+  tts-gateway:
+    build:
+      context: ./tts-gateway
+      dockerfile: Dockerfile
+    container_name: f5-tts-wyoming
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./tts-gateway/cache:/app/cache
+    environment:
+      - CACHE_DIR=/app/cache
+      - VOICEPACK_DIR=/app/voicepack
+      - STRESS_DICT_PATH=/app/stress_dict.zlib
+      - PIPER_HOST=127.0.0.1
+      - PIPER_PORT=10201
+      - KOKORO_HOST=127.0.0.1
+      - KOKORO_PORT=10205
+      - KOKORO_VOICE=bm_george
+      - SERVER_PORT=10200
+      - API_PORT=10202
+    depends_on:
+      - wyoming-piper
+      - wyoming-kokoro
+
+  wyoming-piper:
+    image: rhasspy/wyoming-piper:latest
+    container_name: wyoming-piper
+    restart: unless-stopped
+    ports:
+      - "10201:10200"
+    volumes:
+      - ./tts-gateway/piper-models:/data
+    command:
+      - --voice
+      - ru_RU-baranov-medium
+      - --data-dir
+      - /data
+      - --download-dir
+      - /data
+      - --sentence-silence
+      - "0.18"
+      - --length-scale
+      - "0.98"
+      - --noise-scale
+      - "0.44"
+      - --noise-w
+      - "0.36"
+
+  wyoming-kokoro:
+    image: nordwestt/kokoro-wyoming:latest
+    container_name: wyoming-kokoro
+    restart: unless-stopped
+    ports:
+      - "10205:10210"
+    command:
+      - --uri
+      - tcp://0.0.0.0:10210
+
+  wyoming-gigaam:
+    image: yusinv/wyoming-gigaam:latest
+    container_name: wyoming-gigaam
+    restart: unless-stopped
+    ports:
+      - "10305:10300"
+    volumes:
+      - ./data/gigaam:/data
+    command:
+      - --model
+      - rnnt
+      - --data-dir
+      - /data
+      - --device
+      - cpu
+      - --uri
+      - tcp://0.0.0.0:10300
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./data/ollama:/root/.ollama
+      - ./ollama:/models:ro
+    environment:
+      - OLLAMA_KEEP_ALIVE=24h
+      - OLLAMA_NUM_PARALLEL=1
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_NUM_THREADS=6
+
+  ollama-init:
+    image: ollama/ollama:latest
+    container_name: ollama-init
+    restart: "no"
+    network_mode: host
+    depends_on:
+      - ollama
+    volumes:
+      - ./ollama:/models:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        until ollama list >/dev/null 2>&1; do sleep 2; done;
+        ollama pull qwen2.5:1.5b &&
+        ollama create jarvis-ultra:latest -f /models/Modelfile
+
+  searxng:
+    image: searxng/searxng:latest
+    container_name: searxng
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data/searxng:/etc/searxng
+    environment:
+      - UWSGI_WORKERS=2
+      - UWSGI_THREADS=2
+    depends_on:
+      - searxng-redis
+
+  searxng-redis:
+    image: redis:alpine
+    container_name: searxng-redis
+    restart: unless-stopped
+    command: redis-server --save "" --appendonly no
+
+  music-assistant:
+    image: ghcr.io/music-assistant/server:latest
+    container_name: music-assistant
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - SYS_ADMIN
+      - DAC_READ_SEARCH
+    security_opt:
+      - apparmor:unconfined
+    volumes:
+      - ./data/music-assistant:/data
+    environment:
+      - TZ=Europe/Moscow
+      - LOG_LEVEL=info

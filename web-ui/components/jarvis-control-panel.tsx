@@ -1,0 +1,2694 @@
+'use client'
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Activity,
+  AlarmClock,
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CircleHelp,
+  Cpu,
+  Database,
+  Eye,
+  EyeOff,
+  Gauge,
+  Globe2,
+  HardDrive,
+  Heart,
+  Languages,
+  Lightbulb,
+  ListTodo,
+  LoaderCircle,
+  LockKeyhole,
+  Menu,
+  Mic,
+  Mic2,
+  Moon,
+  Music,
+  Network,
+  Pause,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  Search,
+  Send,
+  Settings2,
+  Shield,
+  SkipForward,
+  Speaker,
+  Sparkles,
+  Sun,
+  ThumbsDown,
+  Trash2,
+  Volume2,
+  Wifi,
+  X,
+  Zap,
+} from 'lucide-react'
+import {
+  addMemory,
+  addPronunciation,
+  checkManagedServer,
+  controlMedia,
+  createAlarm,
+  createRoutine,
+  createSkill,
+  deleteAlarm,
+  deleteManagedServer,
+  deleteMemory,
+  deleteProfile,
+  deletePronunciation,
+  deleteReminder,
+  deleteRoutine,
+  deleteScheduledAction,
+  deleteSkill,
+  detectTelegramChatId,
+  flushDndBuffer,
+  getAuthStatus,
+  getFlashInfo,
+  getManagedServers,
+  getSettings,
+  getUiState,
+  intercomAudio,
+  intercomSpeak,
+  loginPin,
+  mockUiState,
+  saveCalendarIcs,
+  saveManagedServer,
+  saveSettings,
+  sendTelegramTest,
+  setGuardConfig,
+  setModes,
+  synthesizeTtsPreview,
+  testHaConnection,
+  testLlmConnection,
+  testProxyConnection,
+  toggleAlarm,
+  toggleRoutine,
+  toggleSkill,
+  upsertProfile,
+  type FlashInfo,
+  type HaSyncResult,
+  type JarvisSettings,
+  type JarvisUiState,
+  type ManagedServerItem,
+} from '@/lib/jarvis-api'
+
+type Language = 'EN' | 'RU'
+type View = 'dashboard' | 'settings' | 'flasher'
+
+const labels = {
+  EN: {
+    dashboard: 'Dashboard',
+    settings: 'Setup & settings',
+    flasher: 'Speaker flasher',
+    overview: 'SYSTEM OVERVIEW',
+    online: 'J.A.R.V.I.S. Brain — Online',
+    offline: 'J.A.R.V.I.S. Brain — Preview',
+    subtitleCalm: 'Your home is calm. All systems are operating normally.',
+    subtitleNight: 'Night mode is active. Quiet responses enabled.',
+    subtitleDnd: 'Do Not Disturb is active. Notifications are queued.',
+    profile: 'User profile',
+    memory: 'Long-term memory',
+    pronunciation: 'Pronunciation dictionary',
+    schedule: 'Alarms & reminders',
+    buffer: 'Night / DND buffer',
+    dialogues: 'Recent dialogues',
+    skills: 'Custom skills',
+    viewAll: 'Show all',
+    collapse: 'Collapse',
+    add: 'Add',
+    search: 'Search memories…',
+    remember: 'Remember a new fact…',
+    flush: 'Flush all',
+    wizard: 'First-run setup wizard',
+    continue: 'Continue setup',
+    security: 'Security',
+    home: 'Home Assistant',
+    ai: 'AI & Proxy',
+    voice: 'Voice & Alerts',
+    flash: 'Flash speaker',
+    save: 'Save changes',
+    test: 'Test connection',
+    back: 'Back to dashboard',
+    connected: 'Connected',
+    start: 'Start flashing',
+    connect: 'Select local COM port',
+    board: 'Select your hardware',
+    settingsTitle: 'Make J.A.R.V.I.S. yours',
+    settingsSub: 'Connect your home, tune the intelligence, and shape how your assistant sounds.',
+    flashTitle: 'Bring your speaker online',
+    flashSub: 'Provision a voice satellite to your local network.',
+    cancel: 'Cancel',
+    generate: 'Create skill',
+    quickModes: 'QUICK MODES',
+    nightMode: 'Night Mode',
+    dndMode: 'DND Mode',
+    autoNight: 'Auto-Night (23:00–07:00)',
+    flushBtn: 'Flush DND buffer',
+    testTg: 'Test Telegram',
+    refresh: 'Refresh',
+  },
+  RU: {
+    dashboard: 'Панель управления',
+    settings: 'Настройка',
+    flasher: 'Прошивка колонки',
+    overview: 'ОБЗОР СИСТЕМЫ',
+    online: 'Мозг J.A.R.V.I.S. — в сети',
+    offline: 'Мозг J.A.R.V.I.S. — предпросмотр',
+    subtitleCalm: 'Дома спокойно. Все системы работают штатно.',
+    subtitleNight: 'Активен ночной режим. Колонка отвечает тише.',
+    subtitleDnd: 'Активен режим «Не беспокоить». Уведомления отложены.',
+    profile: 'Профиль пользователя',
+    memory: 'Долговременная память',
+    pronunciation: 'Словарь произношения',
+    schedule: 'Будильники и напоминания',
+    buffer: 'Ночной режим / DND',
+    dialogues: 'Недавние диалоги',
+    skills: 'Пользовательские навыки',
+    viewAll: 'Показать все',
+    collapse: 'Свернуть',
+    add: 'Добавить',
+    search: 'Поиск в памяти…',
+    remember: 'Запомнить новый факт…',
+    flush: 'Очистить всё',
+    wizard: 'Первоначальная настройка',
+    continue: 'Продолжить настройку',
+    security: 'Безопасность',
+    home: 'Home Assistant',
+    ai: 'ИИ и прокси',
+    voice: 'Голос и уведомления',
+    flash: 'Прошивка колонки',
+    save: 'Сохранить',
+    test: 'Проверить соединение',
+    back: 'К панели управления',
+    connected: 'Подключено',
+    start: 'Начать прошивку',
+    connect: 'Выбрать COM-порт',
+    board: 'Выберите устройство',
+    settingsTitle: 'Настройте J.A.R.V.I.S.',
+    settingsSub: 'Подключите умный дом, настройте интеллект и голос ассистента.',
+    flashTitle: 'Подключите голосовую колонку',
+    flashSub: 'Настройте голосовой спутник в локальной сети.',
+    cancel: 'Отмена',
+    generate: 'Создать навык',
+    quickModes: 'БЫСТРЫЕ РЕЖИМЫ',
+    nightMode: 'Ночной режим',
+    dndMode: 'Не беспокоить',
+    autoNight: 'Авто-ночь (23:00–07:00)',
+    flushBtn: 'Сбросить буфер DND',
+    testTg: 'Тест в Telegram',
+    refresh: 'Обновить',
+  },
+} as const
+
+function Panel({
+  title,
+  icon: Icon,
+  action,
+  children,
+  className = '',
+}: {
+  title: string
+  icon: typeof Brain
+  action?: React.ReactNode
+  children: React.ReactNode
+  className?: string
+}) {
+  return (
+    <section className={`panel ${className}`}>
+      <div className="panel-head">
+        <div className="panel-title">
+          <span className="panel-icon">
+            <Icon size={16} />
+          </span>
+          <h2>{title}</h2>
+        </div>
+        {action}
+      </div>
+      {children}
+    </section>
+  )
+}
+
+function Toggle({ checked, onChange, label }: { checked: boolean; onChange: () => void; label: string }) {
+  return (
+    <button type="button" aria-label={label} aria-pressed={checked} onClick={onChange} className={`toggle ${checked ? 'is-on' : ''}`}>
+      <span />
+    </button>
+  )
+}
+
+function Field({
+  label,
+  placeholder = '',
+  type = 'text',
+  value,
+  onChange,
+  secret = false,
+}: {
+  label: string
+  placeholder?: string
+  type?: string
+  value: string
+  onChange: (val: string) => void
+  secret?: boolean
+}) {
+  const [shown, setShown] = useState(false)
+  return (
+    <label className="field">
+      <span>{label}</span>
+      <div className="field-wrap">
+        <input
+          type={secret && !shown ? 'password' : type}
+          placeholder={placeholder}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+        {secret && (
+          <button type="button" aria-label={shown ? 'Скрыть' : 'Показать'} onClick={() => setShown(!shown)}>
+            {shown ? <EyeOff size={15} /> : <Eye size={15} />}
+          </button>
+        )}
+      </div>
+    </label>
+  )
+}
+
+function formatGreeting(lang: Language, name: string): { eyebrow: string; title: string } {
+  const now = new Date()
+  const hr = now.getHours()
+  const locale = lang === 'RU' ? 'ru-RU' : 'en-US'
+  const eyebrow = now
+    .toLocaleDateString(locale, { weekday: 'long', day: 'numeric', month: 'long' })
+    .toUpperCase()
+  const cleanName = name.trim() || 'Сэр'
+  if (lang === 'EN') {
+    const part = hr >= 5 && hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : hr < 23 ? 'Good evening' : 'Good night'
+    return { eyebrow, title: `${part}, ${cleanName}.` }
+  }
+  const part = hr >= 5 && hr < 12 ? 'Доброе утро' : hr < 17 ? 'Добрый день' : hr < 23 ? 'Добрый вечер' : 'Доброй ночи'
+  return { eyebrow, title: `${part}, ${cleanName}.` }
+}
+
+function formatTurnTime(ts: number, lang: Language): string {
+  if (!ts) return ''
+  return new Date(ts * 1000).toLocaleTimeString(lang === 'RU' ? 'ru-RU' : 'en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+export default function JarvisControlPanel() {
+  const [lang, setLang] = useState<Language>('RU')
+  const [view, setView] = useState<View>('dashboard')
+  const [collapsed, setCollapsed] = useState(false)
+  const [mobileNav, setMobileNav] = useState(false)
+  const [toast, setToast] = useState('')
+
+  // Auth PIN state
+  const [authChecked, setAuthChecked] = useState(false)
+  const [authLocked, setAuthLocked] = useState(false)
+  const [pinInput, setPinInput] = useState('')
+  const [pinError, setPinError] = useState('')
+
+  // Live backend state
+  const [state, setState] = useState<JarvisUiState>(mockUiState)
+  const [settings, setSettings] = useState<JarvisSettings>({
+    user_name: 'Пользователь',
+    honorific: 'Сэр',
+    city: 'Москва',
+    timezone: 'Europe/Moscow',
+    ha_url: 'http://homeassistant.local:8123',
+    llm_provider: 'gemini',
+    llm_model: 'gemini-flash-lite-latest',
+    llm_fallback: 'ollama:jarvis-ultra:latest',
+    llm_persona: 'classic',
+    proxy_mode: 'direct',
+    proxy_url: '',
+    route_llm: true,
+    route_tg: false,
+    route_search: false,
+    stt_engine: 'gigaam',
+    stt_lang: 'ru',
+    tts_engine: 'piper',
+    tts_voice: 'baranov',
+    tts_speed: 100,
+    tts_dsp: 'jarvis_studio',
+    speaker_board: 'ESP32-S3-Korvo-2',
+    wake_word: 'Джарвис',
+    wake_sensitivity: 85,
+    jarvis_host: '',
+  })
+  const [haEntities, setHaEntities] = useState<HaSyncResult['entities'] | null>(null)
+  const [flashInfo, setFlashInfo] = useState<FlashInfo>({
+    firmware_available: false,
+    firmware_filename: null,
+    firmware_size: 0,
+    server_ports: [],
+    saved_board: 'ESP32-S3-Korvo-2',
+  })
+
+  // Dashboard interactive forms
+  const [query, setQuery] = useState('')
+  const [factInput, setFactInput] = useState('')
+  const [showAddProfile, setShowAddProfile] = useState(false)
+  const [profKey, setProfKey] = useState('')
+  const [profVal, setProfVal] = useState('')
+  const [showAddPron, setShowAddPron] = useState(false)
+  const [pronWord, setPronWord] = useState('')
+  const [pronVal, setPronVal] = useState('')
+  const [showAddAlarm, setShowAddAlarm] = useState(false)
+  const [alarmTime, setAlarmTime] = useState('07:30')
+  const [alarmLabel, setAlarmLabel] = useState('Подъём')
+  const [calUrl, setCalUrl] = useState('')
+  const [showAllTurns, setShowAllTurns] = useState(false)
+  const [skillPrompt, setSkillPrompt] = useState('')
+  const [skillBusy, setSkillBusy] = useState(false)
+  const [intercomText, setIntercomText] = useState('')
+  const [intercomBusy, setIntercomBusy] = useState(false)
+  const [recordingIntercom, setRecordingIntercom] = useState(false)
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const [routineText, setRoutineText] = useState('')
+  const [routineBusy, setRoutineBusy] = useState(false)
+
+  // Settings diagnostics
+  const [step, setStep] = useState(0)
+  const [wizard, setWizard] = useState(true)
+  const [haStatusMsg, setHaStatusMsg] = useState('')
+  const [llmStatusMsg, setLlmStatusMsg] = useState('')
+  const [proxyStatusMsg, setProxyStatusMsg] = useState('')
+  const [testingLlm, setTestingLlm] = useState(false)
+  const [testingProxy, setTestingProxy] = useState(false)
+  const [playingTts, setPlayingTts] = useState(false)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
+
+  // Managed Remote SSH Servers
+  const [servers, setServers] = useState<ManagedServerItem[]>([])
+  const [srvName, setSrvName] = useState('')
+  const [srvHost, setSrvHost] = useState('')
+  const [srvPort, setSrvPort] = useState('22')
+  const [srvUser, setSrvUser] = useState('root')
+  const [srvSecret, setSrvSecret] = useState('')
+  const [checkingSrvId, setCheckingSrvId] = useState<number | null>(null)
+  const [srvReport, setSrvReport] = useState('')
+
+  // Hardware Flasher state (Web Serial + esptool-js)
+  const [board, setBoard] = useState('ESP32-S3-Korvo-2')
+  const [serialPort, setSerialPort] = useState<any>(null)
+  const [serialPortLabel, setSerialPortLabel] = useState('')
+  const [flashProgress, setFlashProgress] = useState(0)
+  const [serialLog, setSerialLog] = useState<string[]>([
+    '[готово] Консоль прошивки ESP32-S3 инициализирована.',
+    '[инфо] Подключите колонку по USB-кабелю и выберите COM-порт.',
+  ])
+
+  const t = labels[lang]
+  const notify = useCallback((message: string) => {
+    setToast(message)
+    window.setTimeout(() => setToast(''), 3000)
+  }, [])
+
+  const appendLog = useCallback((msg: string) => {
+    const now = new Date().toLocaleTimeString('ru-RU', { hour12: false })
+    setSerialLog((prev) => [...prev, `[${now}] ${msg}`].slice(-30))
+  }, [])
+
+  const loadAll = useCallback(async (quiet = true) => {
+    const st = await getUiState()
+    setState(st)
+    setCalUrl(st.modes?.calendar_ics_url || '')
+
+    const auth = await getAuthStatus()
+    setAuthLocked(Boolean(auth.required && !auth.authenticated))
+    setAuthChecked(true)
+
+    if (!auth.required || auth.authenticated) {
+      try {
+        const sRes = await getSettings()
+        if (sRes.ok && sRes.settings) {
+          setSettings((prev) => ({ ...prev, ...sRes.settings }))
+          if (typeof sRes.settings.wizard_dismissed === 'boolean') {
+            setWizard(!sRes.settings.wizard_dismissed)
+          }
+          if (typeof sRes.settings.speaker_board === 'string' && sRes.settings.speaker_board) {
+            setBoard(sRes.settings.speaker_board)
+          }
+        }
+      } catch {
+        // Ignore if preview mock
+      }
+    }
+
+    const fi = await getFlashInfo()
+    setFlashInfo(fi)
+    const sr = await getManagedServers()
+    if (sr.ok) setServers(sr.servers || [])
+    if (!quiet) {
+      notify(lang === 'RU' ? 'Состояние системы обновлено' : 'System state refreshed')
+    }
+  }, [lang, notify])
+
+  useEffect(() => {
+    void loadAll(true)
+    const id = window.setInterval(() => {
+      void getUiState().then(setState).catch(() => {})
+    }, 15000)
+    return () => window.clearInterval(id)
+  }, [loadAll])
+
+  const handlePinUnlock = async () => {
+    setPinError('')
+    try {
+      const res = await loginPin(pinInput)
+      if (res.ok) {
+        setAuthLocked(false)
+        setPinInput('')
+        await loadAll(true)
+      }
+    } catch (e) {
+      setPinError(e instanceof Error ? e.message : 'Неверный PIN')
+    }
+  }
+
+  const updateSetting = (key: string, val: string | number | boolean) => {
+    setSettings((prev) => ({ ...prev, [key]: val }))
+  }
+
+  const filteredMemories = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return state.memories
+    return state.memories.filter((m) => m.fact.toLowerCase().includes(q))
+  }, [state.memories, query])
+
+  const night = Boolean(state.modes?.night_mode)
+  const dnd = Boolean(state.modes?.dnd_mode)
+  const autoNight = Boolean(state.modes?.night_auto)
+  const allAlarms = state.all_alarms ?? state.alarms ?? []
+  const pronEntries = Object.entries(state.pronunciations || {})
+  const turns = showAllTurns ? [...state.recent_turns].reverse() : [...state.recent_turns].slice(-4).reverse()
+  const userName = String(settings.user_name || state.profile.find((p) => p.key_name === 'preferred_name')?.value_text || 'Сэр')
+  const { eyebrow, title } = formatGreeting(lang, userName)
+  const subtitle = night ? t.subtitleNight : dnd ? t.subtitleDnd : t.subtitleCalm
+
+  const handleModeToggle = async (patch: { night_mode?: boolean; night_auto?: boolean; dnd_mode?: boolean }) => {
+    try {
+      const res = await setModes(patch)
+      setState((prev) => ({
+        ...prev,
+        modes: {
+          ...prev.modes,
+          night_mode: res.night_mode,
+          night_auto: res.night_auto,
+          dnd_mode: res.dnd_mode,
+        },
+        health: {
+          ...prev.health,
+          night_mode: res.night_mode,
+          dnd_mode: res.dnd_mode,
+        },
+      }))
+      notify(lang === 'RU' ? 'Режим обновлён' : 'Mode updated')
+    } catch {
+      notify(lang === 'RU' ? 'Ошибка переключения режима' : 'Failed to toggle mode')
+    }
+  }
+
+  const handleFlushDnd = async () => {
+    const res = await flushDndBuffer()
+    notify(
+      res.count > 0
+        ? lang === 'RU'
+          ? `Доставлено отложенных уведомлений: ${res.count}`
+          : `Delivered ${res.count} queued notifications`
+        : lang === 'RU'
+          ? 'Буфер DND пуст'
+          : 'DND buffer is already empty',
+    )
+    await loadAll(true)
+  }
+
+  const handleTestTelegram = async () => {
+    const res = await sendTelegramTest('🔔 Тестовое уведомление из веб-панели Джарвиса.')
+    notify(
+      res.sent
+        ? lang === 'RU'
+          ? 'Тестовое сообщение отправлено в Telegram'
+          : 'Telegram test message sent'
+        : `${lang === 'RU' ? 'Ошибка Telegram' : 'Telegram error'}: ${res.reason}`,
+    )
+  }
+
+  const guardEnabled = Boolean(state.guard?.enabled)
+  const guardNoise = state.guard?.noise_db ?? null
+  const media = state.media
+  const routines = state.routines ?? []
+
+  const handleToggleGuard = async () => {
+    try {
+      const res = await setGuardConfig({ enabled: !guardEnabled })
+      setState((prev) => ({
+        ...prev,
+        guard: { enabled: res.enabled, threshold_db: res.threshold_db, noise_db: res.noise_db },
+      }))
+      notify(
+        res.enabled
+          ? lang === 'RU'
+            ? 'Акустическая охрана включена'
+            : 'Acoustic guard enabled'
+          : lang === 'RU'
+            ? 'Акустическая охрана выключена'
+            : 'Acoustic guard disabled',
+      )
+    } catch {
+      notify(lang === 'RU' ? 'Ошибка переключения охраны' : 'Failed to toggle guard')
+    }
+  }
+
+  const handleMediaAction = async (action: string, volume_pct?: number) => {
+    try {
+      const res = await controlMedia(action, volume_pct)
+      if (res.media) {
+        setState((prev) => ({ ...prev, media: res.media }))
+      }
+      if (res.speech && action !== 'volume') notify(res.speech)
+      if (action === 'like' || action === 'dislike' || action === 'play_favorites') {
+        await loadAll(true)
+      }
+    } catch {
+      notify(lang === 'RU' ? 'Ошибка управления плеером' : 'Media control failed')
+    }
+  }
+
+  const handleIntercomSpeak = async () => {
+    const txt = intercomText.trim()
+    if (!txt || intercomBusy) return
+    setIntercomBusy(true)
+    try {
+      const res = await intercomSpeak(txt)
+      if (res.ok) {
+        setIntercomText('')
+        notify(lang === 'RU' ? 'Объявление отправлено на колонку' : 'Announcement sent to speaker')
+      } else {
+        notify(res.error || (lang === 'RU' ? 'Ошибка интеркома' : 'Intercom failed'))
+      }
+    } catch {
+      notify(lang === 'RU' ? 'Ошибка интеркома' : 'Intercom failed')
+    } finally {
+      setIntercomBusy(false)
+    }
+  }
+
+  const handleToggleIntercomRecord = async () => {
+    if (recordingIntercom) {
+      mediaRecorderRef.current?.stop()
+      setRecordingIntercom(false)
+      return
+    }
+    if (!navigator?.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      notify(lang === 'RU' ? 'Микрофон недоступен (требуется HTTPS или localhost)' : 'Microphone unavailable')
+      return
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const chunks: BlobPart[] = []
+      const recorder = new MediaRecorder(stream)
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) chunks.push(e.data)
+      }
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((tr) => tr.stop())
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' })
+        if (blob.size < 200) return
+        setIntercomBusy(true)
+        try {
+          const res = await intercomAudio(blob)
+          notify(
+            res.ok
+              ? lang === 'RU'
+                ? 'Голосовое объявление воспроизводится на колонке'
+                : 'Voice broadcast playing on speaker'
+              : res.error || 'Intercom audio error',
+          )
+        } catch {
+          notify(lang === 'RU' ? 'Ошибка отправки голоса' : 'Voice broadcast failed')
+        } finally {
+          setIntercomBusy(false)
+        }
+      }
+      mediaRecorderRef.current = recorder
+      recorder.start()
+      setRecordingIntercom(true)
+    } catch {
+      notify(lang === 'RU' ? 'Нет доступа к микрофону браузера' : 'Microphone permission denied')
+    }
+  }
+
+  const handleCreateRoutine = async () => {
+    const txt = routineText.trim()
+    if (!txt || routineBusy) return
+    setRoutineBusy(true)
+    try {
+      const res = await createRoutine(txt)
+      if (res.ok) {
+        setRoutineText('')
+        if (res.routines) {
+          setState((prev) => ({ ...prev, routines: res.routines }))
+        } else {
+          await loadAll(true)
+        }
+        notify(res.speech || (lang === 'RU' ? 'Рутина добавлена' : 'Routine created'))
+      } else {
+        notify(res.error || (lang === 'RU' ? 'Не удалось разобрать правило' : 'Could not parse routine'))
+      }
+    } catch {
+      notify(lang === 'RU' ? 'Ошибка создания рутины' : 'Failed to create routine')
+    } finally {
+      setRoutineBusy(false)
+    }
+  }
+
+  const handleAddProfile = async () => {
+    if (!profKey.trim() || !profVal.trim()) return
+    await upsertProfile(profKey.trim(), profVal.trim())
+    setProfKey('')
+    setProfVal('')
+    setShowAddProfile(false)
+    notify(lang === 'RU' ? 'Профиль обновлён' : 'Profile updated')
+    await loadAll(true)
+  }
+
+  const handleAddFact = async () => {
+    if (!factInput.trim()) return
+    await addMemory(factInput.trim())
+    setFactInput('')
+    notify(lang === 'RU' ? 'Факт сохранён в памяти' : 'Fact saved to memory')
+    await loadAll(true)
+  }
+
+  const handleAddPron = async () => {
+    if (!pronWord.trim() || !pronVal.trim()) return
+    const res = await addPronunciation(pronWord.trim(), pronVal.trim())
+    if (res.ok === false) {
+      notify(res.error || 'Ошибка словаря произношения')
+      return
+    }
+    setPronWord('')
+    setPronVal('')
+    setShowAddPron(false)
+    notify(lang === 'RU' ? 'Произношение добавлено' : 'Pronunciation saved')
+    await loadAll(true)
+  }
+
+  const handleCreateAlarm = async () => {
+    const res = await createAlarm(alarmTime, alarmLabel)
+    if (!res.ok) {
+      notify(res.error || 'Ошибка создания будильника')
+      return
+    }
+    setShowAddAlarm(false)
+    notify(lang === 'RU' ? `Будильник на ${alarmTime} добавлен` : `Alarm set for ${alarmTime}`)
+    await loadAll(true)
+  }
+
+  const handleSaveCalendar = async () => {
+    await saveCalendarIcs(calUrl.trim())
+    notify(lang === 'RU' ? 'Ссылка календаря сохранена' : 'Calendar URL saved')
+    await loadAll(true)
+  }
+
+  const handleCreateSkill = async () => {
+    if (!skillPrompt.trim() || skillBusy) return
+    setSkillBusy(true)
+    try {
+      const res = await createSkill(skillPrompt.trim())
+      notify(res.message || (res.ok ? 'Навык создан' : 'Не удалось создать навык'))
+      if (res.ok) {
+        setSkillPrompt('')
+        await loadAll(true)
+      }
+    } finally {
+      setSkillBusy(false)
+    }
+  }
+
+  const handleSaveSettings = async () => {
+    try {
+      const res = await saveSettings({ ...settings, speaker_board: board, wizard_dismissed: !wizard })
+      if (res.settings) setSettings(res.settings)
+      notify(lang === 'RU' ? 'Настройки сохранены в базе данных' : 'Settings saved successfully')
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Ошибка сохранения')
+    }
+  }
+
+  const handleTestHa = async () => {
+    setHaStatusMsg(lang === 'RU' ? 'Проверка...' : 'Testing...')
+    const res = await testHaConnection(String(settings.ha_url || ''), String(settings.ha_token || ''))
+    if (res.ok) {
+      setHaEntities(res.entities || null)
+      const msg =
+        lang === 'RU'
+          ? `Подключено · ${res.states_count} сущностей (${res.latency_ms} мс)`
+          : `Connected · ${res.states_count} entities (${res.latency_ms} ms)`
+      setHaStatusMsg(msg)
+      notify(msg)
+    } else {
+      setHaStatusMsg(res.error || 'Error')
+      notify(res.error || 'HA connection failed')
+    }
+  }
+
+  const handleTestLlm = async () => {
+    setTestingLlm(true)
+    try {
+      const res = await testLlmConnection(settings as Record<string, unknown>)
+      if (res.ok) {
+        const msg = `${res.latency_ms} мс · «${res.reply}»`
+        setLlmStatusMsg(msg)
+        notify(msg)
+      } else {
+        setLlmStatusMsg(res.error || 'Ошибка')
+        notify(res.error || 'LLM test failed')
+      }
+    } finally {
+      setTestingLlm(false)
+    }
+  }
+
+  const handleTestProxy = async () => {
+    setTestingProxy(true)
+    try {
+      const res = await testProxyConnection(settings as Record<string, unknown>)
+      if (res.ok) {
+        const msg = `IP: ${res.exit_ip} (${res.latency_ms} мс)`
+        setProxyStatusMsg(msg)
+        notify(msg)
+      } else {
+        setProxyStatusMsg(res.error || 'Ошибка прокси')
+        notify(res.error || 'Proxy test failed')
+      }
+    } finally {
+      setTestingProxy(false)
+    }
+  }
+
+  const handlePlayTtsPreview = async () => {
+    if (playingTts) return
+    setPlayingTts(true)
+    try {
+      const phrase =
+        lang === 'RU'
+          ? `К вашим услугам, ${settings.honorific || 'сэр'}. Голосовой модуль работает в штатном режиме.`
+          : 'At your service, sir. Voice engine is operating normally.'
+      const blob = await synthesizeTtsPreview(phrase, String(settings.tts_voice || 'jarvis'))
+      const url = URL.createObjectURL(blob)
+      const audio = new Audio(url)
+      audioRef.current = audio
+      audio.onended = () => {
+        setPlayingTts(false)
+        URL.revokeObjectURL(url)
+      }
+      audio.onerror = () => {
+        setPlayingTts(false)
+        URL.revokeObjectURL(url)
+      }
+      await audio.play()
+    } catch (e) {
+      setPlayingTts(false)
+      notify(e instanceof Error ? e.message : 'Ошибка TTS теста')
+    }
+  }
+
+  const handleDetectTelegram = async () => {
+    const res = await detectTelegramChatId(String(settings.tg_bot_token || ''))
+    if (res.ok && res.chat_id) {
+      updateSetting('tg_chat_id', res.chat_id)
+      notify(
+        lang === 'RU'
+          ? `Найден Chat ID: ${res.chat_id}${res.bot_username ? ` (@${res.bot_username})` : ''}`
+          : `Detected Chat ID: ${res.chat_id}`,
+      )
+    } else {
+      notify(res.error || 'Не удалось определить Chat ID')
+    }
+  }
+
+  const handlePickWebSerialPort = async () => {
+    const nav = navigator as unknown as { serial?: { requestPort: () => Promise<any> } }
+    if (!nav.serial) {
+      const isHttpIp = window.location.protocol === 'http:' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1'
+      const hint = isHttpIp
+        ? 'Chrome разрешает Web Serial только на HTTPS или localhost. Откройте через SSH-туннель на localhost:8787 или добавьте адрес в chrome://flags/#unsafely-treat-insecure-origin-as-secure.'
+        : 'Web Serial поддерживается в Chrome / Edge на компьютере.'
+      appendLog(hint)
+      notify(hint)
+      return
+    }
+    try {
+      const port = await nav.serial.requestPort()
+      setSerialPort(port)
+      const info = port.getInfo?.() || {}
+      const label = info.usbVendorId
+        ? `USB ${info.usbVendorId.toString(16).toUpperCase()}:${(info.usbProductId || 0).toString(16).toUpperCase()}`
+        : 'Web Serial COM'
+      setSerialPortLabel(label)
+      appendLog(`Выбран локальный порт: ${label}`)
+      notify(`${t.connected}: ${label}`)
+    } catch {
+      appendLog('Выбор COM-порта отменён пользователем.')
+    }
+  }
+
+  const runFlash = async () => {
+    if (flashProgress > 0 && flashProgress < 100) return
+    if (!flashInfo.firmware_available) {
+      notify(lang === 'RU' ? 'На сервере нет файла прошивки .factory.bin' : 'Firmware binary not found on server')
+      return
+    }
+    if (!serialPort) {
+      await handlePickWebSerialPort()
+      return
+    }
+
+    setFlashProgress(4)
+    setSerialLog([])
+    appendLog(`Загружаем прошивку (${(flashInfo.firmware_size / 1024 / 1024).toFixed(2)} MB)...`)
+    let transport: any = null
+    try {
+      const binResp = await fetch('/api/flash/firmware.factory.bin')
+      if (!binResp.ok) throw new Error(`HTTP ${binResp.status}`)
+      const fwBytes = new Uint8Array(await binResp.arrayBuffer())
+      appendLog('Образ загружен. Подключаемся к ESP32 через Web Serial...')
+      setFlashProgress(12)
+
+      const { ESPLoader, Transport } = await import('esptool-js')
+      transport = new Transport(serialPort, true)
+      const loader = new ESPLoader({
+        transport,
+        baudrate: 460800,
+        romBaudrate: 115200,
+        terminal: {
+          clean: () => setSerialLog([]),
+          writeLine: (data: string) => {
+            if (data.trim()) appendLog(data.trim())
+          },
+          write: (data: string) => {
+            if (data.trim()) appendLog(data.trim())
+          },
+        },
+      })
+      const chip = await loader.main()
+      appendLog(`Чип обнаружен: ${chip}`)
+      setFlashProgress(26)
+
+      await loader.writeFlash({
+        fileArray: [{ data: fwBytes, address: 0x0 }],
+        flashSize: 'keep',
+        flashMode: 'keep',
+        flashFreq: 'keep',
+        eraseAll: false,
+        compress: true,
+        reportProgress: (_idx: number, written: number, total: number) => {
+          const pct = 26 + Math.round((written / Math.max(1, total)) * 70)
+          setFlashProgress(Math.min(96, pct))
+        },
+      })
+      appendLog('Перезагрузка устройства...')
+      await loader.after('hard_reset')
+      setFlashProgress(100)
+      appendLog('Прошивка успешно завершена!')
+      notify(lang === 'RU' ? 'Колонка успешно прошита!' : 'Speaker flashed successfully!')
+    } catch (e) {
+      const errMsg = e instanceof Error ? e.message : String(e)
+      appendLog(`Ошибка прошивки: ${errMsg}`)
+      setFlashProgress(0)
+      notify(`Ошибка прошивки: ${errMsg}`)
+    } finally {
+      if (transport) {
+        try {
+          await transport.disconnect()
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  const serviceEntries = Object.entries(state.services || {})
+  const onlineCount = serviceEntries.filter(([, ok]) => ok).length
+
+  if (authChecked && authLocked) {
+    return (
+      <div className="app-shell" style={{ display: 'grid', placeItems: 'center', padding: 24 }}>
+        <section className="panel" style={{ width: '100%', maxWidth: 380, textAlign: 'center' }}>
+          <div className="brand" style={{ justifyContent: 'center', marginBottom: 16 }}>
+            <div className="brand-mark">
+              <span>J</span>
+              <i />
+            </div>
+            <div style={{ textAlign: 'left' }}>
+              <strong>J.A.R.V.I.S.</strong>
+              <small>HOME INTELLIGENCE</small>
+            </div>
+          </div>
+          <h2 style={{ fontSize: 18, margin: '0 0 6px' }}>{lang === 'RU' ? 'Панель защищена PIN-кодом' : 'Dashboard Locked'}</h2>
+          <p style={{ margin: '0 0 18px', fontSize: 13.5, color: '#6e6e73' }}>
+            {lang === 'RU' ? 'Введите локальный PIN-код администратора' : 'Enter your local administrator PIN'}
+          </p>
+          <div className="field-wrap" style={{ marginBottom: 12 }}>
+            <input
+              type="password"
+              value={pinInput}
+              placeholder="PIN"
+              onChange={(e) => setPinInput(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && void handlePinUnlock()}
+              style={{ textAlign: 'center', letterSpacing: 4 }}
+            />
+          </div>
+          {pinError && <p style={{ color: '#ff3b30', fontSize: 13.5, margin: '0 0 10px' }}>{pinError}</p>}
+          <button className="flash-primary" onClick={() => void handlePinUnlock()}>
+            <LockKeyhole size={14} /> {lang === 'RU' ? 'Разблокировать' : 'Unlock'}
+          </button>
+        </section>
+      </div>
+    )
+  }
+
+  const navItems: [View, typeof Activity, string][] = [
+    ['dashboard', Activity, t.dashboard],
+    ['settings', Settings2, t.settings],
+    ['flasher', Radio, t.flasher],
+  ]
+
+  const homeTemp = state.home?.temperature
+  const homeCity = state.home?.city || String(settings.city || 'Москва')
+  const homeDevices = state.home?.active_devices ?? 0
+
+  return (
+    <div className="app-shell">
+      <aside className={`sidebar ${collapsed ? 'sidebar-collapsed' : ''} ${mobileNav ? 'mobile-open' : ''}`}>
+        <div className="brand">
+          <div className="brand-mark">
+            <span>J</span>
+            <i />
+          </div>
+          {!collapsed && (
+            <div>
+              <strong>J.A.R.V.I.S.</strong>
+              <small>HOME INTELLIGENCE</small>
+            </div>
+          )}
+          <button className="mobile-close" onClick={() => setMobileNav(false)} aria-label="Закрыть меню">
+            <X size={16} />
+          </button>
+        </div>
+
+        {!collapsed && <div className="nav-label">{t.overview}</div>}
+        <nav className="main-nav">
+          {navItems.map(([key, Icon, label]) => (
+            <button
+              key={key}
+              onClick={() => {
+                setView(key)
+                setMobileNav(false)
+              }}
+              className={`nav-item ${view === key ? 'active' : ''}`}
+              title={collapsed ? label : undefined}
+            >
+              <Icon size={17} />
+              {!collapsed && <span>{label}</span>}
+              {key === 'dashboard' && !collapsed && <span className="nav-count">⌘ 1</span>}
+            </button>
+          ))}
+        </nav>
+
+        {!collapsed && (
+          <>
+            <div className="sidebar-divider" />
+            <div className="home-card">
+              <div className="home-card-top">
+                <span className="home-dot" />
+                <span>{lang === 'EN' ? 'HOME STATUS' : 'СОСТОЯНИЕ ДОМА'}</span>
+                <Wifi size={14} />
+              </div>
+              <div className="home-card-title">
+                {night ? (
+                  lang === 'EN' ? (
+                    <>Night mode<br />is quiet.</>
+                  ) : (
+                    <>Тихий ночной<br />режим.</>
+                  )
+                ) : dnd ? (
+                  lang === 'EN' ? (
+                    <>Do Not<br />Disturb.</>
+                  ) : (
+                    <>Режим<br />не беспокоить.</>
+                  )
+                ) : lang === 'EN' ? (
+                  <>Everything feels<br />just right.</>
+                ) : (
+                  <>Дома всё<br />спокойно.</>
+                )}
+              </div>
+              <div className="home-card-meta">
+                <span>
+                  <Sun size={13} /> {homeTemp !== null && homeTemp !== undefined ? `${Math.round(homeTemp)}° ${homeCity}` : homeCity}
+                </span>
+                <span>·</span>
+                <span>
+                  {lang === 'EN' ? `${homeDevices} active` : `активно: ${homeDevices}`}
+                </span>
+              </div>
+              <div className="home-card-wave">
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+                <i />
+              </div>
+            </div>
+            <div className="sidebar-spacer" />
+            <button
+              className="help-link"
+              onClick={() => {
+                setView('settings')
+                setStep(1)
+              }}
+            >
+              <CircleHelp size={16} />
+              {lang === 'EN' ? 'Connections & API' : 'Интеграции и ключи'}
+              <ChevronRight size={14} />
+            </button>
+            <div className="user-mini">
+              <div className="avatar">{userName.slice(0, 1).toUpperCase()}</div>
+              <div>
+                <strong>{userName}</strong>
+                <small>{lang === 'EN' ? 'Home administrator' : 'Администратор дома'}</small>
+              </div>
+            </div>
+          </>
+        )}
+        {collapsed && (
+          <div className="sidebar-bottom-icon">
+            <div className="avatar">{userName.slice(0, 1).toUpperCase()}</div>
+          </div>
+        )}
+      </aside>
+
+      {mobileNav && <button className="nav-backdrop" onClick={() => setMobileNav(false)} aria-label="Закрыть меню" />}
+
+      <div className="main-column">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button className="icon-button menu-button" onClick={() => setMobileNav(true)} aria-label="Меню">
+              <Menu size={18} />
+            </button>
+            <button className="icon-button collapse-button" onClick={() => setCollapsed(!collapsed)} aria-label="Свернуть панель">
+              <ChevronLeft size={17} />
+            </button>
+            <div className="breadcrumb">
+              <span>J.A.R.V.I.S.</span>
+              <ChevronRight size={13} />
+              <strong>{view === 'dashboard' ? t.dashboard : view === 'settings' ? t.settings : t.flasher}</strong>
+            </div>
+          </div>
+          <div className="topbar-right">
+            <div className="brain-status">
+              <span className="live-dot" />
+              <span>{state._mock ? t.offline : t.online}</span>
+            </div>
+            <div className="top-divider" />
+            <div className="language">
+              <Languages size={14} />
+              <button className={lang === 'EN' ? 'selected' : ''} onClick={() => setLang('EN')}>
+                EN
+              </button>
+              <span>/</span>
+              <button className={lang === 'RU' ? 'selected' : ''} onClick={() => setLang('RU')}>
+                RU
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <div className="telemetry">
+          <div className="telemetry-metrics">
+            <span>
+              <Cpu size={13} /> LOAD <b>{state.system.load_1m ?? '—'}</b>
+            </span>
+            <span>
+              <Database size={13} /> RAM <b>{state.system.mem_used_pct != null ? `${state.system.mem_used_pct}%` : '—'}</b>
+            </span>
+            <span>
+              <HardDrive size={13} /> DISK <b>{state.system.disk_free_gb != null ? `${state.system.disk_free_gb} GB` : '—'}</b>
+            </span>
+            <span>
+              <Gauge size={13} /> FOCUS{' '}
+              <b>{state.focus?.active ? `${Math.ceil(state.focus.remaining_sec / 60)}m` : lang === 'RU' ? 'выкл' : 'off'}</b>
+            </span>
+          </div>
+          <div className="health-pills">
+            {serviceEntries.length > 0 ? (
+              serviceEntries.map(([name, ok]) => (
+                <span key={name} className={`health ${ok ? '' : 'warning'}`}>
+                  <i />
+                  {name}
+                </span>
+              ))
+            ) : (
+              <span className="health">
+                <i />
+                {onlineCount} services
+              </span>
+            )}
+          </div>
+        </div>
+
+        <main className="content">
+          {view === 'dashboard' && (
+            <>
+              <div className="page-heading">
+                <div>
+                  <div className="eyebrow">
+                    <span className="heading-line" />
+                    {eyebrow}
+                  </div>
+                  <h1>{title}</h1>
+                  <p>{subtitle}</p>
+                </div>
+                <button className="refresh-button" onClick={() => void loadAll(false)}>
+                  <RefreshCw size={14} /> {t.refresh}
+                </button>
+              </div>
+
+              <div className="quick-actions">
+                <div className="quick-label">
+                  <Zap size={14} />
+                  <span>{t.quickModes}</span>
+                </div>
+                <button className={`mode-chip ${night ? 'mode-active' : ''}`} onClick={() => void handleModeToggle({ night_mode: !night })}>
+                  <Moon size={14} />
+                  {t.nightMode}
+                  <span className="mode-indicator" />
+                </button>
+                <button className={`mode-chip ${dnd ? 'mode-active' : ''}`} onClick={() => void handleModeToggle({ dnd_mode: !dnd })}>
+                  <AlarmClock size={14} />
+                  {t.dndMode}
+                  <span className="mode-indicator" />
+                </button>
+                <button className={`mode-chip ${autoNight ? 'mode-active' : ''}`} onClick={() => void handleModeToggle({ night_auto: !autoNight })}>
+                  <Sun size={14} />
+                  {t.autoNight}
+                  <span className="mode-indicator" />
+                </button>
+                <button className="mode-chip" onClick={() => void handleFlushDnd()}>
+                  <Send size={13} />
+                  {t.flushBtn}
+                </button>
+                <button className="mode-chip" onClick={() => void handleTestTelegram()}>
+                  <Radio size={13} />
+                  {t.testTg}
+                </button>
+                <button className={`mode-chip ${guardEnabled ? 'mode-active' : ''}`} onClick={() => void handleToggleGuard()}>
+                  <Shield size={13} />
+                  {lang === 'RU' ? 'Охрана' : 'Guard'}
+                  {guardNoise !== null && <span style={{ opacity: 0.72, fontSize: 12 }}>({guardNoise.toFixed(0)} дБ)</span>}
+                  <span className="mode-indicator" />
+                </button>
+              </div>
+
+              <div className="dashboard-grid">
+                <Panel
+                  title={t.profile}
+                  icon={LockKeyhole}
+                  action={
+                    <button className="text-action" onClick={() => setShowAddProfile(!showAddProfile)}>
+                      <Plus size={14} />
+                      {t.add}
+                    </button>
+                  }
+                >
+                  {showAddProfile && (
+                    <div className="memory-form" style={{ marginBottom: 10 }}>
+                      <input
+                        placeholder={lang === 'RU' ? 'Ключ (напр. work)' : 'Key'}
+                        value={profKey}
+                        onChange={(e) => setProfKey(e.target.value)}
+                      />
+                      <input
+                        placeholder={lang === 'RU' ? 'Значение' : 'Value'}
+                        value={profVal}
+                        onChange={(e) => setProfVal(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && void handleAddProfile()}
+                      />
+                      <button type="button" onClick={() => void handleAddProfile()} aria-label={t.add}>
+                        <Check size={15} />
+                      </button>
+                    </div>
+                  )}
+                  <div className="profile-list">
+                    {state.profile.length === 0 ? (
+                      <p style={{ color: '#86868b', fontSize: 13.5 }}>{lang === 'RU' ? 'Пока пусто' : 'Empty'}</p>
+                    ) : (
+                      state.profile.map((item) => (
+                        <div className="profile-row" key={item.key_name}>
+                          <span>{item.key_name}</span>
+                          <strong>{item.value_text}</strong>
+                          <button
+                            aria-label={`Delete ${item.key_name}`}
+                            onClick={() => void deleteProfile(item.key_name).then(() => loadAll(true))}
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </Panel>
+
+                <Panel
+                  title={t.memory}
+                  icon={Brain}
+                  action={
+                    <span className="count-pill">
+                      {state.memories.length} · RAG {state.memories_with_vectors}
+                    </span>
+                  }
+                >
+                  <div className="memory-form">
+                    <input
+                      aria-label={t.remember}
+                      placeholder={t.remember}
+                      value={factInput}
+                      onChange={(e) => setFactInput(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && void handleAddFact()}
+                    />
+                    <button onClick={() => void handleAddFact()} aria-label={t.add}>
+                      <Plus size={16} />
+                    </button>
+                  </div>
+                  <div className="search-box">
+                    <Search size={14} />
+                    <input aria-label={t.search} placeholder={t.search} value={query} onChange={(e) => setQuery(e.target.value)} />
+                    <span>⌘ K</span>
+                  </div>
+                  <div className="fact-list">
+                    {filteredMemories.length === 0 ? (
+                      <p style={{ color: '#86868b', fontSize: 13.5, paddingTop: 8 }}>{lang === 'RU' ? 'Факты не найдены' : 'No facts'}</p>
+                    ) : (
+                      filteredMemories.map((item) => (
+                        <div className="fact-row" key={item.id}>
+                          <div className="fact-bullet" />
+                          <div>
+                            <p>{item.fact}</p>
+                            <small>
+                              {item.has_vector ? 'VECTOR RAG' : 'TEXT'}
+                              {item.created_at ? ` · ${item.created_at.slice(0, 10)}` : ''}
+                            </small>
+                          </div>
+                          <button
+                            aria-label="Удалить факт"
+                            onClick={() => void deleteMemory(item.id).then(() => loadAll(true))}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </Panel>
+
+                <Panel
+                  title={t.pronunciation}
+                  icon={Volume2}
+                  action={<span className="count-pill">{pronEntries.length}</span>}
+                >
+                  {showAddPron && (
+                    <div className="memory-form" style={{ marginBottom: 10 }}>
+                      <input
+                        placeholder={lang === 'RU' ? 'Слово (например Jarvis)' : 'Word'}
+                        value={pronWord}
+                        onChange={(e) => setPronWord(e.target.value)}
+                      />
+                      <input
+                        placeholder={lang === 'RU' ? 'Ударение (дж+арвис)' : 'Reading'}
+                        value={pronVal}
+                        onChange={(e) => setPronVal(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && void handleAddPron()}
+                      />
+                      <button type="button" onClick={() => void handleAddPron()} aria-label={t.add}>
+                        <Check size={15} />
+                      </button>
+                    </div>
+                  )}
+                  <div className="fact-list">
+                    {pronEntries.length === 0 ? (
+                      <p style={{ color: '#86868b', fontSize: 13.5 }}>{lang === 'RU' ? 'Словарь пуст' : 'Dictionary empty'}</p>
+                    ) : (
+                      pronEntries.map(([word, reading]) => (
+                        <div className="pronunciation-row" key={word}>
+                          <div>
+                            <strong>{word}</strong>
+                            <span>{reading}</span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span className="phonetic-tag">PIPER</span>
+                            <button
+                              className="remove-skill"
+                              aria-label={`Удалить ${word}`}
+                              onClick={() => void deletePronunciation(word).then(() => loadAll(true))}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  <button className="add-row" onClick={() => setShowAddPron(!showAddPron)}>
+                    <Plus size={14} /> {showAddPron ? t.cancel : lang === 'RU' ? 'Добавить произношение' : 'Add pronunciation'}
+                  </button>
+                </Panel>
+
+                <Panel
+                  title={t.schedule}
+                  icon={AlarmClock}
+                  action={
+                    <button className="text-action" onClick={() => setShowAddAlarm(!showAddAlarm)}>
+                      <Plus size={14} />
+                      {showAddAlarm ? t.cancel : t.add}
+                    </button>
+                  }
+                >
+                  {showAddAlarm && (
+                    <div className="memory-form" style={{ marginBottom: 10 }}>
+                      <input type="time" value={alarmTime} onChange={(e) => setAlarmTime(e.target.value)} style={{ maxWidth: 110 }} />
+                      <input
+                        placeholder={lang === 'RU' ? 'Название будильника' : 'Alarm label'}
+                        value={alarmLabel}
+                        onChange={(e) => setAlarmLabel(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && void handleCreateAlarm()}
+                      />
+                      <button type="button" onClick={() => void handleCreateAlarm()} aria-label={t.add}>
+                        <Check size={15} />
+                      </button>
+                    </div>
+                  )}
+                  <div className="reminder-list">
+                    {allAlarms.map((al) => (
+                      <div className="reminder-row" key={`al-${al.id}`}>
+                        <span className="reminder-icon">
+                          <AlarmClock size={15} />
+                        </span>
+                        <div className="reminder-copy">
+                          <strong>
+                            {al.time_hhmm} · {al.label || (lang === 'RU' ? 'Будильник' : 'Alarm')}
+                          </strong>
+                          <small>{al.weekdays ? `Дни: ${al.weekdays}` : lang === 'RU' ? 'Однократный' : 'One-time'}</small>
+                        </div>
+                        <span className="kind-tag">ALARM</span>
+                        <Toggle
+                          checked={Boolean(al.enabled)}
+                          label={`Toggle ${al.time_hhmm}`}
+                          onChange={() => void toggleAlarm(al.id).then(() => loadAll(true))}
+                        />
+                        <button
+                          className="remove-skill"
+                          aria-label="Удалить будильник"
+                          onClick={() => void deleteAlarm(al.id).then(() => loadAll(true))}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    ))}
+                    {state.reminders.map((rm) => (
+                      <div className="reminder-row" key={`rm-${rm.id}`}>
+                        <span className="reminder-icon reminder-1">
+                          <AlarmClock size={15} />
+                        </span>
+                        <div className="reminder-copy">
+                          <strong>{rm.text}</strong>
+                          <small>{rm.trigger_str}</small>
+                        </div>
+                        <span className="kind-tag">REMINDER</span>
+                        <button
+                          className="remove-skill"
+                          aria-label="Удалить напоминание"
+                          onClick={() => void deleteReminder(rm.id).then(() => loadAll(true))}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    ))}
+                    {state.scheduled_actions.map((ac) => (
+                      <div className="reminder-row" key={`ac-${ac.id}`}>
+                        <span className="reminder-icon reminder-2">
+                          <Zap size={15} />
+                        </span>
+                        <div className="reminder-copy">
+                          <strong>{ac.command_text}</strong>
+                          <small>{ac.trigger_str}</small>
+                        </div>
+                        <span className="kind-tag">ACTION</span>
+                        <button
+                          className="remove-skill"
+                          aria-label="Отменить команду"
+                          onClick={() => void deleteScheduledAction(ac.id).then(() => loadAll(true))}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    ))}
+                    {allAlarms.length === 0 && state.reminders.length === 0 && state.scheduled_actions.length === 0 && (
+                      <p style={{ color: '#86868b', fontSize: 13.5 }}>
+                        {lang === 'RU' ? 'Активных будильников и напоминаний нет' : 'No active alarms or reminders'}
+                      </p>
+                    )}
+                  </div>
+                  <div className="memory-form" style={{ marginTop: 12, marginBottom: 0 }}>
+                    <Globe2 size={15} style={{ marginLeft: 12, color: '#86868b', flexShrink: 0 }} />
+                    <input
+                      placeholder={lang === 'RU' ? 'ICS URL календаря для брифинга' : 'External ICS calendar URL'}
+                      value={calUrl}
+                      onChange={(e) => setCalUrl(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && void handleSaveCalendar()}
+                    />
+                    <button type="button" onClick={() => void handleSaveCalendar()} aria-label={t.save}>
+                      <Check size={15} />
+                    </button>
+                  </div>
+                </Panel>
+
+                <Panel
+                  title={t.buffer}
+                  icon={Moon}
+                  action={
+                    <button className="text-action" onClick={() => void handleFlushDnd()}>
+                      {t.flush}
+                    </button>
+                  }
+                >
+                  <div className="buffer-summary">
+                    <div className="buffer-count">{String(state.deferred_notifications.length).padStart(2, '0')}</div>
+                    <div>
+                      <strong>
+                        {dnd || night
+                          ? lang === 'RU'
+                            ? 'Отложено до утра / снятия DND'
+                            : 'Deferred until morning'
+                          : lang === 'RU'
+                            ? 'Буфер уведомлений'
+                            : 'Notification buffer'}
+                      </strong>
+                      <small>{lang === 'RU' ? 'Доставка в Telegram и на колонку' : 'Next delivery at 07:00 or manual flush'}</small>
+                    </div>
+                    <span className="buffer-status">{dnd || night ? 'ACTIVE' : 'READY'}</span>
+                  </div>
+                  {state.deferred_notifications.length === 0 ? (
+                    <p style={{ color: '#86868b', fontSize: 13.5 }}>{lang === 'RU' ? 'Очередь пуста' : 'No deferred notifications'}</p>
+                  ) : (
+                    state.deferred_notifications.map((n) => (
+                      <div className="buffer-message" key={n.id}>
+                        <span className="message-dot amber" />
+                        <span>
+                          <b>{n.source}:</b> {n.text}
+                        </span>
+                        <small>{n.created_at?.slice(11, 16) || ''}</small>
+                      </div>
+                    ))
+                  )}
+                </Panel>
+
+                <Panel title={t.dialogues} icon={Activity}>
+                  {turns.length === 0 ? (
+                    <p style={{ color: '#86868b', fontSize: 13.5 }}>{lang === 'RU' ? 'История диалогов за сутки пуста' : 'No recent turns'}</p>
+                  ) : (
+                    <div className="fact-list" style={{ maxHeight: showAllTurns ? 260 : 170 }}>
+                      {turns.map((turn, idx) => {
+                        const isAi = turn.role !== 'user'
+                        return (
+                          <div className={`dialogue ${isAi ? 'assistant-dialogue' : ''}`} key={`${turn.ts}-${idx}`}>
+                            <div className={`dialogue-avatar ${isAi ? 'ai-avatar' : 'user-avatar'}`}>
+                              {isAi ? <Sparkles size={13} /> : userName.slice(0, 1).toUpperCase()}
+                            </div>
+                            <div>
+                              <div className="dialogue-meta">
+                                <strong>{isAi ? 'J.A.R.V.I.S.' : userName}</strong>
+                                <span>{formatTurnTime(turn.ts, lang)}</span>
+                              </div>
+                              <p>{turn.text}</p>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                  {state.recent_turns.length > 4 && (
+                    <button className="see-dialogues" onClick={() => setShowAllTurns(!showAllTurns)}>
+                      {showAllTurns ? t.collapse : `${t.viewAll} (${state.recent_turns.length})`}
+                      <ChevronRight size={14} />
+                    </button>
+                  )}
+                </Panel>
+
+                <Panel title={t.skills} icon={Sparkles} className="skills-panel">
+                  <div className="skill-prompt">
+                    <input
+                      aria-label={t.generate}
+                      placeholder={
+                        lang === 'RU'
+                          ? 'Опишите новый навык (например: сколько дней до нового года)…'
+                          : 'Describe a skill, e.g. days until New Year…'
+                      }
+                      value={skillPrompt}
+                      onChange={(e) => setSkillPrompt(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && void handleCreateSkill()}
+                    />
+                    <button onClick={() => void handleCreateSkill()} disabled={skillBusy}>
+                      {skillBusy ? <LoaderCircle size={13} className="spin" /> : <Sparkles size={13} />}
+                      {skillBusy ? (lang === 'RU' ? 'Пишу код…' : 'Building…') : t.generate}
+                    </button>
+                  </div>
+                  {state.skills.length === 0 ? (
+                    <p style={{ color: '#86868b', fontSize: 13.5, margin: 0 }}>
+                      {lang === 'RU' ? 'Самописных навыков пока нет' : 'No custom skills yet'}
+                    </p>
+                  ) : (
+                    state.skills.map((sk) => (
+                      <div className="skill-row" key={sk.id}>
+                        <span className="skill-glyph">
+                          <ListTodo size={16} />
+                        </span>
+                        <div>
+                          <strong>{sk.title}</strong>
+                          <small>
+                            {(sk.triggers || []).slice(0, 3).join(', ') || sk.slug} · hits: {sk.hit_count ?? 0}
+                          </small>
+                        </div>
+                        <Toggle
+                          checked={Boolean(sk.enabled)}
+                          label={`Toggle ${sk.title}`}
+                          onChange={() => void toggleSkill(sk.id).then(() => loadAll(true))}
+                        />
+                        <button
+                          className="remove-skill"
+                          aria-label="Удалить навык"
+                          onClick={() => void deleteSkill(sk.id).then(() => loadAll(true))}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </Panel>
+
+                <Panel
+                  title={lang === 'RU' ? 'Музыка и Интерком' : 'Music & Intercom'}
+                  icon={Music}
+                  action={
+                    <span style={{ fontSize: 12.5, color: '#86868b', fontWeight: 500 }}>
+                      {media?.state === 'playing' ? 'PLAYING' : media?.state?.toUpperCase() || 'IDLE'}
+                    </span>
+                  }
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600, fontSize: 15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {media?.title || (lang === 'RU' ? 'Музыка на паузе' : 'Nothing playing')}
+                        </div>
+                        <div style={{ color: '#86868b', fontSize: 13.5 }}>
+                          {media?.artist || (lang === 'RU' ? 'Скажите «Джарвис, включи музыку»' : 'Say "Jarvis, play music"')}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                        <button className="mode-chip" title="Play / Pause" onClick={() => void handleMediaAction('play_pause')}>
+                          {media?.state === 'playing' ? <Pause size={14} /> : <Play size={14} />}
+                        </button>
+                        <button className="mode-chip" title="Next" onClick={() => void handleMediaAction('next')}>
+                          <SkipForward size={14} />
+                        </button>
+                        <button className="mode-chip" title="Like" onClick={() => void handleMediaAction('like')}>
+                          <Heart size={14} />
+                        </button>
+                        <button className="mode-chip" title="Dislike" onClick={() => void handleMediaAction('dislike')}>
+                          <ThumbsDown size={14} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <Volume2 size={15} style={{ color: '#86868b', flexShrink: 0 }} />
+                      <input
+                        type="range"
+                        min={5}
+                        max={100}
+                        value={media?.volume_pct ?? 50}
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          setState((prev) => ({
+                            ...prev,
+                            media: {
+                              entity_id: prev.media?.entity_id || 'media_player.kolonka_jarvis',
+                              state: prev.media?.state || 'idle',
+                              title: prev.media?.title || '',
+                              artist: prev.media?.artist || '',
+                              volume_pct: v,
+                            },
+                          }))
+                        }}
+                        onMouseUp={(e) => void handleMediaAction('volume', Number((e.target as HTMLInputElement).value))}
+                        onTouchEnd={(e) => void handleMediaAction('volume', Number((e.target as HTMLInputElement).value))}
+                        style={{ flex: 1, accentColor: '#0071e3' }}
+                      />
+                      <span style={{ fontSize: 13, color: '#6e6e73', width: 38, textAlign: 'right' }}>{media?.volume_pct ?? 50}%</span>
+                      <button className="mode-chip" onClick={() => void handleMediaAction('play_favorites')}>
+                        <Heart size={12} />
+                        {lang === 'RU' ? `Любимые (${state.liked_tracks?.length ?? 0})` : `Liked (${state.liked_tracks?.length ?? 0})`}
+                      </button>
+                    </div>
+
+                    <div style={{ borderTop: '1px solid rgba(0,0,0,0.06)', paddingTop: 10 }}>
+                      <div style={{ fontSize: 13, fontWeight: 500, color: '#6e6e73', marginBottom: 6 }}>
+                        {lang === 'RU' ? 'Интерком на колонку' : 'Speaker Intercom'}
+                      </div>
+                      <div className="skill-prompt" style={{ marginBottom: 0 }}>
+                        <input
+                          aria-label={lang === 'RU' ? 'Объявление на колонку' : 'Speaker announcement'}
+                          placeholder={lang === 'RU' ? 'Сказать вслух дома: Ужин готов!' : 'Announce on speaker…'}
+                          value={intercomText}
+                          onChange={(e) => setIntercomText(e.target.value)}
+                          onKeyDown={(e) => e.key === 'Enter' && void handleIntercomSpeak()}
+                        />
+                        <button onClick={() => void handleIntercomSpeak()} disabled={intercomBusy}>
+                          <Send size={13} />
+                          {lang === 'RU' ? 'Сказать' : 'Speak'}
+                        </button>
+                        <button
+                          className={recordingIntercom ? 'mode-active' : ''}
+                          style={recordingIntercom ? { background: '#ff3b30', color: '#fff' } : undefined}
+                          onClick={() => void handleToggleIntercomRecord()}
+                          disabled={intercomBusy}
+                          title={lang === 'RU' ? 'Записать и воспроизвести вашим голосом' : 'Record voice broadcast'}
+                        >
+                          <Mic size={13} />
+                          {recordingIntercom ? (lang === 'RU' ? 'Стоп' : 'Stop') : lang === 'RU' ? 'Голос' : 'Voice'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ borderTop: '1px solid rgba(0,0,0,0.06)', paddingTop: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <Shield size={14} style={{ color: guardEnabled ? '#34c759' : '#86868b', flexShrink: 0 }} />
+                      <span style={{ fontSize: 13, color: '#6e6e73', whiteSpace: 'nowrap' }}>
+                        {lang === 'RU' ? 'Порог охраны:' : 'Guard threshold:'} {Math.round(state.guard?.threshold_db ?? -38)} dB
+                      </span>
+                      <input
+                        type="range"
+                        min={-55}
+                        max={-15}
+                        step={1}
+                        value={Math.round(state.guard?.threshold_db ?? -38)}
+                        onChange={(e) => {
+                          const v = Number(e.target.value)
+                          setState((prev) => ({
+                            ...prev,
+                            guard: { enabled: prev.guard?.enabled ?? false, threshold_db: v, noise_db: prev.guard?.noise_db ?? null },
+                          }))
+                        }}
+                        onMouseUp={(e) =>
+                          void setGuardConfig({ threshold_db: Number((e.target as HTMLInputElement).value) }).then((res) =>
+                            setState((prev) => ({ ...prev, guard: { enabled: res.enabled, threshold_db: res.threshold_db, noise_db: res.noise_db } })),
+                          )
+                        }
+                        onTouchEnd={(e) =>
+                          void setGuardConfig({ threshold_db: Number((e.target as HTMLInputElement).value) }).then((res) =>
+                            setState((prev) => ({ ...prev, guard: { enabled: res.enabled, threshold_db: res.threshold_db, noise_db: res.noise_db } })),
+                          )
+                        }
+                        style={{ flex: 1, accentColor: '#34c759' }}
+                      />
+                      <span style={{ fontSize: 12.5, color: '#86868b', whiteSpace: 'nowrap' }}>
+                        {guardNoise !== null ? `${guardNoise.toFixed(0)} dB` : '—'}
+                      </span>
+                    </div>
+                  </div>
+                </Panel>
+
+                <Panel
+                  title={lang === 'RU' ? 'Голосовые рутины' : 'Voice Routines'}
+                  icon={Zap}
+                  action={<span style={{ fontSize: 12.5, color: '#86868b', fontWeight: 500 }}>{routines.length}</span>}
+                >
+                  <div className="skill-prompt">
+                    <input
+                      aria-label={lang === 'RU' ? 'Правило рутины' : 'Routine rule'}
+                      placeholder={
+                        lang === 'RU'
+                          ? 'Например: Каждый будний день в 08:30 расскажи погоду…'
+                          : 'e.g. Every weekday at 08:30 tell weather…'
+                      }
+                      value={routineText}
+                      onChange={(e) => setRoutineText(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && void handleCreateRoutine()}
+                    />
+                    <button onClick={() => void handleCreateRoutine()} disabled={routineBusy}>
+                      {routineBusy ? <LoaderCircle size={13} className="spin" /> : <Plus size={13} />}
+                      {lang === 'RU' ? 'Добавить' : 'Add'}
+                    </button>
+                  </div>
+                  {routines.length === 0 ? (
+                    <p style={{ color: '#86868b', fontSize: 13.5, margin: 0 }}>
+                      {lang === 'RU'
+                        ? 'Рутин пока нет. Задайте расписание или правило «когда выключаю ТВ после 22:00…»'
+                        : 'No voice routines yet.'}
+                    </p>
+                  ) : (
+                    routines.map((rt) => (
+                      <div className="skill-row" key={rt.id}>
+                        <span className="skill-glyph">
+                          <Zap size={16} />
+                        </span>
+                        <div>
+                          <strong>{rt.title}</strong>
+                          <small>{rt.action_text}</small>
+                        </div>
+                        <Toggle
+                          checked={Boolean(rt.enabled)}
+                          label={`Toggle ${rt.title}`}
+                          onChange={() =>
+                            void toggleRoutine(rt.id).then((res) => {
+                              if (res.routines) setState((prev) => ({ ...prev, routines: res.routines }))
+                            })
+                          }
+                        />
+                        <button
+                          className="remove-skill"
+                          aria-label={lang === 'RU' ? 'Удалить рутину' : 'Delete routine'}
+                          onClick={() =>
+                            void deleteRoutine(rt.id).then((res) => {
+                              if (res.routines) setState((prev) => ({ ...prev, routines: res.routines }))
+                            })
+                          }
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </Panel>
+              </div>
+
+              <div className="bottom-note">
+                <Shield size={14} />
+                <span>{lang === 'RU' ? 'Локальное хранилище · Все данные остаются в вашей сети' : 'Your home data stays on your network'}</span>
+                <span className="note-dot">·</span>
+                <span>{lang === 'RU' ? `Навыков: ${state.skills.length}` : `Skills: ${state.skills.length}`}</span>
+                <button onClick={() => setView('settings')}>
+                  {lang === 'RU' ? 'Параметры подключений' : 'Connection details'} <ChevronRight size={13} />
+                </button>
+              </div>
+            </>
+          )}
+
+          {view === 'settings' && (
+            <>
+              <div className="page-heading subpage-heading">
+                <div>
+                  <div className="eyebrow">
+                    <span className="heading-line" />
+                    {lang === 'RU' ? 'КОНФИГУРАЦИЯ И ОНБОРДИНГ' : 'PERSONALIZE YOUR ASSISTANT'}
+                  </div>
+                  <h1>{t.settingsTitle}</h1>
+                  <p>{t.settingsSub}</p>
+                </div>
+                <button className="save-button" onClick={() => void handleSaveSettings()}>
+                  <Check size={15} />
+                  {t.save}
+                </button>
+              </div>
+
+              {wizard && (
+                <section className="wizard">
+                  <div className="wizard-intro">
+                    <div className="wizard-icon">
+                      <Sparkles size={17} />
+                    </div>
+                    <div>
+                      <strong>{t.wizard}</strong>
+                      <p>
+                        {lang === 'RU'
+                          ? 'Пройдите шаги по очереди, чтобы подключить дом, нейросеть, голос и колонку.'
+                          : "Let's get your assistant ready, one step at a time."}
+                      </p>
+                    </div>
+                    <button
+                      className="wizard-dismiss"
+                      onClick={() => {
+                        setWizard(false)
+                        void saveSettings({ wizard_dismissed: true })
+                      }}
+                      aria-label="Скрыть мастер"
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                  <div className="wizard-steps">
+                    {[t.security, t.home, t.ai, t.voice, t.flash].map((item, i) => (
+                      <button
+                        key={item}
+                        className={`wizard-step ${step === i ? 'current' : step > i ? 'completed' : ''}`}
+                        onClick={() => setStep(i)}
+                      >
+                        <span>{step > i ? <Check size={13} /> : `0${i + 1}`}</span>
+                        {item}
+                        {i < 4 && <i />}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="wizard-footer">
+                    <span>
+                      {lang === 'RU' ? `Шаг ${step + 1} из 5` : `Step ${step + 1} of 5`} <b>·</b>{' '}
+                      {lang === 'RU' ? 'Все ключи хранятся локально в SQLite' : 'All credentials stay local in SQLite'}
+                    </span>
+                    <button onClick={() => (step === 4 ? setView('flasher') : setStep(step + 1))}>
+                      {t.continue}
+                      <ChevronRight size={14} />
+                    </button>
+                  </div>
+                </section>
+              )}
+
+              <div className="settings-layout">
+                <aside className="settings-nav">
+                  {(
+                    [
+                      ['security', Shield, t.security],
+                      ['homeassistant', Activity, t.home],
+                      ['ai', Brain, t.ai],
+                      ['voice', Mic2, t.voice],
+                      ['flash', Radio, t.flash],
+                      ['servers', HardDrive, lang === 'RU' ? 'Серверы (SSH)' : 'SSH Servers'],
+                    ] as const
+                  ).map(([id, Icon, label], i) => (
+                    <button key={id} className={step === i ? 'selected' : ''} onClick={() => setStep(i)}>
+                      <Icon size={15} />
+                      {label}
+                    </button>
+                  ))}
+                </aside>
+
+                <div className="settings-main">
+                  {step === 0 && (
+                    <Panel title={lang === 'RU' ? 'Безопасность и профиль' : 'Security & personalization'} icon={Shield}>
+                      <div className="settings-fields">
+                        <Field
+                          label={lang === 'RU' ? 'PIN-код доступа к панели (опционально)' : 'Admin PIN lock (optional)'}
+                          placeholder={settings.has_admin_pin ? String(settings.admin_pin_masked || '••••') : 'Оставьте пустым без блокировки'}
+                          value={String(settings.admin_pin || '')}
+                          onChange={(v) => updateSetting('admin_pin', v)}
+                          secret
+                        />
+                        <Field
+                          label={lang === 'RU' ? 'Имя пользователя' : 'Preferred name'}
+                          value={String(settings.user_name || '')}
+                          onChange={(v) => updateSetting('user_name', v)}
+                        />
+                        <Field
+                          label={lang === 'RU' ? 'Обращение (напр. сэр)' : 'Honorific'}
+                          value={String(settings.honorific || '')}
+                          onChange={(v) => updateSetting('honorific', v)}
+                        />
+                        <Field
+                          label={lang === 'RU' ? 'Город' : 'City'}
+                          value={String(settings.city || '')}
+                          onChange={(v) => updateSetting('city', v)}
+                        />
+                        <Field
+                          label={lang === 'RU' ? 'Часовой пояс' : 'Timezone'}
+                          value={String(settings.timezone || '')}
+                          onChange={(v) => updateSetting('timezone', v)}
+                        />
+                      </div>
+                      <div className="settings-footer">
+                        <span>
+                          {settings.has_admin_pin
+                            ? lang === 'RU'
+                              ? 'PIN-код включён (оставьте пустым, чтобы не менять)'
+                              : 'PIN lock is active'
+                            : lang === 'RU'
+                              ? 'Блокировка PIN-кодом сейчас выключена'
+                              : 'Local PIN lock is currently off'}
+                        </span>
+                        <button className="outline-button" onClick={() => void handleSaveSettings()}>
+                          <Check size={13} /> {t.save}
+                        </button>
+                      </div>
+                    </Panel>
+                  )}
+
+                  {step === 1 && (
+                    <Panel title={lang === 'RU' ? 'Интеграция с Home Assistant' : 'Home Assistant integration'} icon={Activity}>
+                      <div className="settings-fields">
+                        <Field
+                          label="Home Assistant URL"
+                          value={String(settings.ha_url || '')}
+                          onChange={(v) => updateSetting('ha_url', v)}
+                        />
+                        <Field
+                          label="Long-Lived Access Token"
+                          placeholder={settings.has_ha_token ? String(settings.ha_token_masked || '••••') : 'Вставьте токен из профиля HA'}
+                          value={String(settings.ha_token || '')}
+                          onChange={(v) => updateSetting('ha_token', v)}
+                          secret
+                        />
+                      </div>
+                      <button className="connect-button" onClick={() => void handleTestHa()}>
+                        <Activity size={14} />
+                        {lang === 'RU' ? 'Проверить и загрузить сущности HA' : `${t.test} & Sync entities`}
+                      </button>
+                      {haStatusMsg && <p className="panel-lede">{haStatusMsg}</p>}
+                      <div className="entity-heading">
+                        {lang === 'RU' ? 'НАЗНАЧЕННЫЕ СУЩНОСТИ' : 'ASSIGNED ENTITIES'}{' '}
+                        {haEntities && (
+                          <span className="synced-tag">
+                            <Check size={11} /> SYNCED
+                          </span>
+                        )}
+                      </div>
+                      <div className="settings-fields">
+                        {(
+                          [
+                            ['ha_satellite', lang === 'RU' ? 'Голосовой спутник' : 'Voice satellite', haEntities?.satellites],
+                            ['ha_weather', lang === 'RU' ? 'Погода' : 'Weather entity', haEntities?.weathers],
+                            ['ha_person', lang === 'RU' ? 'Трекер персоны' : 'Person tracker', haEntities?.persons],
+                            ['ha_todo', lang === 'RU' ? 'Список покупок (todo)' : 'Shopping list', haEntities?.todos],
+                            ['ha_tv', lang === 'RU' ? 'ТВ (анти-ложные срабатывания)' : 'TV switch', haEntities?.devices],
+                            ['ha_climate', lang === 'RU' ? 'Климат / Кондиционер' : 'Climate entity', haEntities?.devices],
+                            ['ha_vacuum', lang === 'RU' ? 'Пылесос' : 'Vacuum entity', haEntities?.devices],
+                          ] as const
+                        ).map(([key, label, options]) => (
+                          <label className="field" key={key}>
+                            <span>{label}</span>
+                            {options && options.length > 0 ? (
+                              <select value={String(settings[key] || '')} onChange={(e) => updateSetting(key, e.target.value)}>
+                                <option value="">{lang === 'RU' ? 'Не выбрано' : 'Not assigned'}</option>
+                                {options.map((opt) => (
+                                  <option key={opt.entity_id} value={opt.entity_id}>
+                                    {opt.name} ({opt.entity_id})
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                value={String(settings[key] || '')}
+                                onChange={(e) => updateSetting(key, e.target.value)}
+                                placeholder="entity_id"
+                              />
+                            )}
+                          </label>
+                        ))}
+                      </div>
+                    </Panel>
+                  )}
+
+                  {step === 2 && (
+                    <>
+                      <Panel title={lang === 'RU' ? 'Искусственный интеллект (LLM)' : 'AI & language model'} icon={Brain}>
+                        <div className="provider-grid">
+                          {(
+                            [
+                              ['gemini', 'Google Gemini', '✳', 'gemini-flash-lite-latest'],
+                              ['anthropic', 'Anthropic Claude', '◈', 'claude-3-5-haiku-latest'],
+                              ['openai', 'OpenAI / GPT', '◎', 'gpt-4o-mini'],
+                              ['openrouter', 'OpenRouter', '⌘', 'google/gemini-2.0-flash-001'],
+                              ['ollama', 'Local Ollama', '◌', 'qwen2.5:7b'],
+                              ['custom', 'Custom OpenAI URL', '↗', 'gpt-4o-mini'],
+                            ] as const
+                          ).map(([pid, pname, sym, defModel]) => (
+                            <button
+                              type="button"
+                              key={pid}
+                              className={`provider-card ${settings.llm_provider === pid ? 'provider-active' : ''}`}
+                              onClick={() => {
+                                updateSetting('llm_provider', pid)
+                                updateSetting('llm_model', defModel)
+                              }}
+                            >
+                              <span className="provider-symbol">{sym}</span>
+                              <span>{pname}</span>
+                              {settings.llm_provider === pid && <Check size={13} />}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="settings-fields">
+                          <Field
+                            label="API Key"
+                            placeholder={settings.has_llm_api_key ? String(settings.llm_api_key_masked || '••••') : 'Введите API-ключ'}
+                            value={String(settings.llm_api_key || '')}
+                            onChange={(v) => updateSetting('llm_api_key', v)}
+                            secret
+                          />
+                          <Field
+                            label={lang === 'RU' ? 'Основная модель' : 'Primary model'}
+                            value={String(settings.llm_model || '')}
+                            onChange={(v) => updateSetting('llm_model', v)}
+                          />
+                          <Field
+                            label={lang === 'RU' ? 'Резервная модель (Fallback)' : 'Fallback model'}
+                            value={String(settings.llm_fallback || '')}
+                            onChange={(v) => updateSetting('llm_fallback', v)}
+                          />
+                          <label className="field">
+                            <span>{lang === 'RU' ? 'Характер / Промпт' : 'Persona / System prompt'}</span>
+                            <select value={String(settings.llm_persona || 'classic')} onChange={(e) => updateSetting('llm_persona', e.target.value)}>
+                              <option value="classic">Классический Джарвис</option>
+                              <option value="concise">Краткий ассистент</option>
+                              <option value="custom">Свой системный промпт</option>
+                            </select>
+                          </label>
+                          {(settings.llm_provider === 'ollama' || settings.llm_provider === 'custom') && (
+                            <Field
+                              label="Base URL"
+                              placeholder="http://127.0.0.1:11434"
+                              value={String(settings.llm_base_url || '')}
+                              onChange={(v) => updateSetting('llm_base_url', v)}
+                            />
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 13 }}>
+                          <button className="outline-button" onClick={() => void handleTestLlm()} disabled={testingLlm}>
+                            {testingLlm ? <LoaderCircle size={13} className="spin" /> : <Sparkles size={13} />}
+                            {lang === 'RU' ? 'Проверить промпт' : 'Test prompt'}
+                          </button>
+                          {llmStatusMsg && <span style={{ fontSize: 13.5, color: '#6e6e73' }}>{llmStatusMsg}</span>}
+                        </div>
+                      </Panel>
+
+                      <Panel title={lang === 'RU' ? 'Сеть и VLESS-прокси (опционально)' : 'Network & VLESS proxy'} icon={Network}>
+                        <div className="radio-cards">
+                          {(
+                            [
+                              ['direct', lang === 'RU' ? 'Прямое подключение' : 'Direct connection', lang === 'RU' ? 'Без прокси' : 'Fastest direct route'],
+                              ['vless', lang === 'RU' ? 'Встроенный VLESS' : 'Built-in VLESS', lang === 'RU' ? 'Ссылка vless://...' : 'Encrypted VLESS link'],
+                              ['external', lang === 'RU' ? 'Внешний HTTP / SOCKS5' : 'External HTTP / SOCKS5', lang === 'RU' ? 'Локальный Xray (10809)' : 'Existing proxy server'],
+                            ] as const
+                          ).map(([mode, titleTxt, subTxt]) => (
+                            <label key={mode}>
+                              <input
+                                type="radio"
+                                name="proxy_mode"
+                                checked={settings.proxy_mode === mode}
+                                onChange={() => updateSetting('proxy_mode', mode)}
+                              />
+                              <span>
+                                <strong>{titleTxt}</strong>
+                                <small>{subTxt}</small>
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+                        <div className="settings-fields">
+                          <Field
+                            label="VLESS URI"
+                            placeholder={settings.has_vless_uri ? String(settings.vless_uri_masked || 'vless://••••') : 'vless://...'}
+                            value={String(settings.vless_uri || '')}
+                            onChange={(v) => updateSetting('vless_uri', v)}
+                            secret
+                          />
+                          <Field
+                            label={lang === 'RU' ? 'URL прокси (HTTP / SOCKS5)' : 'External proxy URL'}
+                            value={String(settings.proxy_url || '')}
+                            onChange={(v) => updateSetting('proxy_url', v)}
+                          />
+                        </div>
+                        <div className="route-options">
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(settings.route_llm)}
+                              onChange={(e) => updateSetting('route_llm', e.target.checked)}
+                            />
+                            {lang === 'RU' ? 'Пускать LLM API через прокси' : 'Route LLM API via proxy'}
+                          </label>
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(settings.route_tg)}
+                              onChange={(e) => updateSetting('route_tg', e.target.checked)}
+                            />
+                            {lang === 'RU' ? 'Пускать Telegram через прокси' : 'Route Telegram via proxy'}
+                          </label>
+                          <label>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(settings.route_search)}
+                              onChange={(e) => updateSetting('route_search', e.target.checked)}
+                            />
+                            {lang === 'RU' ? 'Пускать веб-поиск через прокси' : 'Route web search via proxy'}
+                          </label>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 12 }}>
+                          <button className="outline-button" onClick={() => void handleTestProxy()} disabled={testingProxy}>
+                            {testingProxy ? <LoaderCircle size={13} className="spin" /> : <Network size={13} />}
+                            {lang === 'RU' ? 'Проверить прокси' : 'Test proxy'}
+                          </button>
+                          {proxyStatusMsg && <span style={{ fontSize: 13.5, color: '#6e6e73' }}>{proxyStatusMsg}</span>}
+                        </div>
+                        <div className="locked-note">
+                          <LockKeyhole size={13} />{' '}
+                          {lang === 'RU'
+                            ? 'Локальная сеть, Home Assistant, Ollama и колонка всегда работают напрямую'
+                            : 'Local LAN, Home Assistant & Ollama always connect directly'}
+                        </div>
+                      </Panel>
+                    </>
+                  )}
+
+                  {step === 3 && (
+                    <>
+                      <Panel title={lang === 'RU' ? 'Речевой движок (STT и TTS)' : 'Voice engine'} icon={Mic2}>
+                        <div className="settings-fields">
+                          <label className="field">
+                            <span>{lang === 'RU' ? 'Распознавание речи (STT)' : 'Speech-to-text'}</span>
+                            <select value={String(settings.stt_engine || 'gigaam')} onChange={(e) => updateSetting('stt_engine', e.target.value)}>
+                              <option value="gigaam">Локальный GigaAM (10305)</option>
+                              <option value="faster_whisper">Faster-Whisper</option>
+                              <option value="cloud_whisper">Облачный OpenAI / Groq Whisper</option>
+                            </select>
+                          </label>
+                          <label className="field">
+                            <span>{lang === 'RU' ? 'Язык распознавания' : 'Recognition language'}</span>
+                            <select value={String(settings.stt_lang || 'ru')} onChange={(e) => updateSetting('stt_lang', e.target.value)}>
+                              <option value="ru">Русский</option>
+                              <option value="en">English</option>
+                              <option value="auto">Авто</option>
+                            </select>
+                          </label>
+                          <label className="field">
+                            <span>{lang === 'RU' ? 'Синтез речи (TTS)' : 'Text-to-speech'}</span>
+                            <select value={String(settings.tts_engine || 'piper')} onChange={(e) => updateSetting('tts_engine', e.target.value)}>
+                              <option value="piper">Локальный Piper + DSP</option>
+                              <option value="f5">F5-TTS</option>
+                              <option value="openai">OpenAI TTS</option>
+                              <option value="elevenlabs">ElevenLabs</option>
+                            </select>
+                          </label>
+                          <label className="field">
+                            <span>{lang === 'RU' ? 'Голос' : 'Voice'}</span>
+                            <select value={String(settings.tts_voice || 'baranov')} onChange={(e) => updateSetting('tts_voice', e.target.value)}>
+                              <option value="baranov">Баранов · Piper JARVIS</option>
+                              <option value="jarvis">Jarvis Default</option>
+                            </select>
+                          </label>
+                          <label className="field">
+                            <span>
+                              {lang === 'RU' ? 'Скорость речи' : 'Speech speed'} ({String(settings.tts_speed || 100)}%)
+                            </span>
+                            <input
+                              type="range"
+                              min="70"
+                              max="130"
+                              value={Number(settings.tts_speed || 100)}
+                              onChange={(e) => updateSetting('tts_speed', Number(e.target.value))}
+                            />
+                          </label>
+                          <label className="field">
+                            <span>{lang === 'RU' ? 'Обработка звука (DSP)' : 'DSP preset'}</span>
+                            <select value={String(settings.tts_dsp || 'jarvis_studio')} onChange={(e) => updateSetting('tts_dsp', e.target.value)}>
+                              <option value="jarvis_studio">Jarvis Studio (компрессор + тепло)</option>
+                              <option value="natural">Натуральный (без эффектов)</option>
+                            </select>
+                          </label>
+                        </div>
+                        <button className="outline-button test-prompt" onClick={() => void handlePlayTtsPreview()} disabled={playingTts}>
+                          {playingTts ? <LoaderCircle size={14} className="spin" /> : <Volume2 size={14} />}
+                          {playingTts
+                            ? lang === 'RU'
+                              ? 'Синтез и воспроизведение…'
+                              : 'Playing…'
+                            : lang === 'RU'
+                              ? 'Прослушать реальный голос Джарвиса'
+                              : 'Play live voice preview'}
+                        </button>
+                      </Panel>
+
+                      <Panel title={lang === 'RU' ? 'Telegram-бот и веб-поиск' : 'Notifications & web search'} icon={Send}>
+                        <div className="settings-fields">
+                          <Field
+                            label="Telegram Bot Token"
+                            placeholder={settings.has_tg_bot_token ? String(settings.tg_bot_token_masked || '••••') : '1234567890:AA...'}
+                            value={String(settings.tg_bot_token || '')}
+                            onChange={(v) => updateSetting('tg_bot_token', v)}
+                            secret
+                          />
+                          <Field
+                            label="Telegram Chat ID"
+                            value={String(settings.tg_chat_id || '')}
+                            onChange={(v) => updateSetting('tg_chat_id', v)}
+                          />
+                        </div>
+                        <button className="text-action detect-button" onClick={() => void handleDetectTelegram()}>
+                          {lang === 'RU' ? 'Определить Chat ID по /start' : 'Auto-detect via /start'} <ChevronRight size={14} />
+                        </button>
+                        <div className="settings-fields search-engine">
+                          <Field
+                            label="SearXNG URL"
+                            value={String(settings.searxng_url || '')}
+                            onChange={(v) => updateSetting('searxng_url', v)}
+                          />
+                          <Field
+                            label="Tavily / Serper API Key"
+                            placeholder={settings.has_search_api_key ? String(settings.search_api_key_masked || '••••') : 'Опционально'}
+                            value={String(settings.search_api_key || '')}
+                            onChange={(v) => updateSetting('search_api_key', v)}
+                            secret
+                          />
+                        </div>
+                      </Panel>
+                    </>
+                  )}
+
+                  {step === 4 && (
+                    <Panel title={lang === 'RU' ? 'Прошивка колонки по USB' : 'Speaker provisioning'} icon={Speaker}>
+                      <p className="panel-lede">
+                        {lang === 'RU'
+                          ? 'Задайте параметры сети для спутника и перейдите на экран прошивки ESP32.'
+                          : 'Configure your voice satellite and open the hardware flasher.'}
+                      </p>
+                      <div className="settings-fields">
+                        <Field
+                          label="Wi-Fi SSID"
+                          placeholder="2.4 ГГц сеть"
+                          value={String(settings.wifi_ssid || '')}
+                          onChange={(v) => updateSetting('wifi_ssid', v)}
+                        />
+                        <Field
+                          label={lang === 'RU' ? 'Пароль Wi-Fi' : 'Wi-Fi password'}
+                          placeholder={settings.has_wifi_password ? '••••' : 'Введите пароль'}
+                          value={String(settings.wifi_password || '')}
+                          onChange={(v) => updateSetting('wifi_password', v)}
+                          secret
+                        />
+                        <Field
+                          label={lang === 'RU' ? 'IP сервера Джарвиса' : 'J.A.R.V.I.S. host IP'}
+                          value={String(settings.jarvis_host || '')}
+                          onChange={(v) => updateSetting('jarvis_host', v)}
+                        />
+                      </div>
+                      <button className="connect-button" onClick={() => setView('flasher')}>
+                        <Radio size={14} />
+                        {lang === 'RU' ? 'Открыть прошивальщик колонки' : 'Open speaker flasher'}
+                      </button>
+                    </Panel>
+                  )}
+
+                  {step === 5 && (
+                    <>
+                      <Panel title={lang === 'RU' ? 'Добавить удалённый сервер (SSH)' : 'Add remote SSH server'} icon={HardDrive}>
+                        <p className="panel-lede">
+                          {lang === 'RU'
+                            ? 'Джарвис сможет заходить по SSH (только чтение) и проверять нагрузку, диски, systemd и Docker по фразе «сходи посмотри что с сервером ...».'
+                            : 'Allow J.A.R.V.I.S. to inspect disk, memory, systemd, and Docker status via read-only SSH.'}
+                        </p>
+                        <div className="settings-fields">
+                          <Field
+                            label={lang === 'RU' ? 'Имя / псевдоним (напр. prod или nas)' : 'Server alias'}
+                            placeholder="prod"
+                            value={srvName}
+                            onChange={setSrvName}
+                          />
+                          <Field label="IP / Host" placeholder="10.0.0.10" value={srvHost} onChange={setSrvHost} />
+                          <Field label={lang === 'RU' ? 'SSH порт' : 'SSH port'} value={srvPort} onChange={setSrvPort} />
+                          <Field label={lang === 'RU' ? 'Логин' : 'Username'} value={srvUser} onChange={setSrvUser} />
+                          <Field
+                            label={lang === 'RU' ? 'Пароль SSH' : 'SSH Password'}
+                            placeholder="••••"
+                            value={srvSecret}
+                            onChange={setSrvSecret}
+                            secret
+                          />
+                        </div>
+                        <button
+                          className="connect-button"
+                          onClick={() => {
+                            if (!srvHost.trim()) {
+                              notify(lang === 'RU' ? 'Укажите IP или хост' : 'Host is required')
+                              return
+                            }
+                            void saveManagedServer({
+                              name: srvName.trim() || srvHost.trim(),
+                              host: srvHost.trim(),
+                              port: Number(srvPort) || 22,
+                              username: srvUser.trim() || 'root',
+                              secret: srvSecret,
+                            }).then(async (res) => {
+                              if (res.ok) {
+                                setSrvName('')
+                                setSrvHost('')
+                                setSrvSecret('')
+                                notify(lang === 'RU' ? 'Сервер сохранён (пароль зашифрован)' : 'Server saved')
+                                await loadAll(true)
+                              } else {
+                                notify(res.error || 'Ошибка сохранения')
+                              }
+                            })
+                          }}
+                        >
+                          <Plus size={14} /> {lang === 'RU' ? 'Сохранить сервер' : 'Save server'}
+                        </button>
+                      </Panel>
+
+                      <Panel title={lang === 'RU' ? 'Сохранённые серверы' : 'Managed servers'} icon={Database}>
+                        {servers.length === 0 ? (
+                          <p style={{ color: '#86868b', fontSize: 13.5, margin: 0 }}>
+                            {lang === 'RU'
+                              ? 'Пока нет добавленных серверов. Добавьте здесь или напишите боту в Telegram.'
+                              : 'No servers saved yet.'}
+                          </p>
+                        ) : (
+                          <div className="reminder-list">
+                            {servers.map((srv) => (
+                              <div className="reminder-row" key={srv.id}>
+                                <span className={`reminder-icon ${srv.last_status === 'warn' ? 'reminder-1' : ''}`}>
+                                  <HardDrive size={15} />
+                                </span>
+                                <div className="reminder-copy">
+                                  <strong>
+                                    {srv.name} ({srv.username}@{srv.host}:{srv.port})
+                                  </strong>
+                                  <small>{srv.last_summary || (lang === 'RU' ? 'Ещё не проверялся' : 'Not checked yet')}</small>
+                                </div>
+                                <button
+                                  className="outline-button"
+                                  disabled={checkingSrvId === srv.id}
+                                  onClick={() => {
+                                    setCheckingSrvId(srv.id)
+                                    void checkManagedServer(srv.id)
+                                      .then((r) => {
+                                        setSrvReport(r.detailed_report || r.spoken_summary)
+                                        if (r.servers) setServers(r.servers)
+                                        notify(r.spoken_summary)
+                                      })
+                                      .finally(() => setCheckingSrvId(null))
+                                  }}
+                                >
+                                  {checkingSrvId === srv.id ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
+                                  {lang === 'RU' ? 'Проверить' : 'Check'}
+                                </button>
+                                <button
+                                  className="remove-skill"
+                                  aria-label="Удалить сервер"
+                                  onClick={() => void deleteManagedServer(srv.id).then(() => loadAll(true))}
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {srvReport && (
+                          <pre
+                            className="console-log"
+                            style={{ marginTop: 14, height: 'auto', maxHeight: 240, whiteSpace: 'pre-wrap', fontSize: 12, color: '#e5e5ea' }}
+                          >
+                            {srvReport}
+                          </pre>
+                        )}
+                      </Panel>
+                    </>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+
+          {view === 'flasher' && (
+            <>
+              <div className="page-heading subpage-heading">
+                <div>
+                  <div className="eyebrow">
+                    <span className="heading-line" />
+                    {lang === 'RU' ? 'ПРОШИВКА И ПОДКЛЮЧЕНИЕ' : 'HARDWARE PROVISIONING'}
+                  </div>
+                  <h1>{t.flashTitle}</h1>
+                  <p>{t.flashSub}</p>
+                </div>
+                <button className="back-button" onClick={() => setView('dashboard')}>
+                  <ChevronLeft size={14} />
+                  {t.back}
+                </button>
+              </div>
+
+              <div className="flasher-layout">
+                <div className="flasher-main">
+                  <Panel title={t.board} icon={Cpu}>
+                    <div className="board-grid">
+                      {(['ESP32-S3-Korvo-2', 'Home Assistant Voice', 'ESP32-S3-Box-3', 'Generic ESP32-S3'] as const).map((item, i) => (
+                        <button key={item} className={`board-card ${board === item ? 'board-selected' : ''}`} onClick={() => setBoard(item)}>
+                          <div className="board-illustration">
+                            <div className={`board-graphic graphic-${i}`}>
+                              <span />
+                              <i />
+                              <b />
+                            </div>
+                          </div>
+                          <strong>{item}</strong>
+                          <small>{['Audio dev kit', 'Voice Preview Edition', 'Touchscreen speaker', 'I²S mic + amp'][i]}</small>
+                          {board === item && (
+                            <span className="board-check">
+                              <Check size={12} />
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  </Panel>
+
+                  <Panel title={lang === 'RU' ? 'Способ подключения' : 'Connection method'} icon={Network}>
+                    <div className="connection-choice selected-choice">
+                      <div className="connection-choice-head">
+                        <span className="radio-dot" />
+                        <div>
+                          <strong>{lang === 'RU' ? 'Локальный COM-порт браузера · Web Serial' : 'Local browser · Web Serial'}</strong>
+                          <small>
+                            {lang === 'RU'
+                              ? 'Прошивка напрямую из Chrome / Edge по USB-кабелю компьютера'
+                              : 'Connect directly from Chrome or Edge over USB'}
+                          </small>
+                        </div>
+                        <span className="recommended">RECOMMENDED</span>
+                      </div>
+                      <button className="connect-port" onClick={() => void handlePickWebSerialPort()}>
+                        <Radio size={14} />
+                        {serialPortLabel ? `${t.connected}: ${serialPortLabel}` : t.connect}
+                        <ChevronRight size={14} />
+                      </button>
+                      {serialPortLabel && (
+                        <div className="port-detected">
+                          <span className="green-pulse" />
+                          <span>Web Serial</span>
+                          <span className="port-name">{serialPortLabel}</span>
+                          <span className="port-connected">{t.connected}</span>
+                        </div>
+                      )}
+                    </div>
+                    <div className="server-serial">
+                      <div>
+                        <span>{lang === 'RU' ? 'USB-порт на сервере' : 'Server USB port'}</span>
+                        <small>
+                          {flashInfo.server_ports.length > 0
+                            ? `${flashInfo.server_ports.length} обнаружено`
+                            : lang === 'RU'
+                              ? 'На сервере не обнаружено'
+                              : 'No host USB serial ports'}
+                        </small>
+                      </div>
+                      <select disabled={flashInfo.server_ports.length === 0}>
+                        {flashInfo.server_ports.length > 0 ? (
+                          flashInfo.server_ports.map((p) => (
+                            <option key={p} value={p}>
+                              {p}
+                            </option>
+                          ))
+                        ) : (
+                          <option value="">Нет USB-портов</option>
+                        )}
+                      </select>
+                    </div>
+                  </Panel>
+
+                  <Panel title={lang === 'RU' ? 'Параметры спутника' : 'Provisioning'} icon={Wifi}>
+                    <div className="settings-fields">
+                      <Field
+                        label="Wi-Fi SSID"
+                        value={String(settings.wifi_ssid || '')}
+                        onChange={(v) => updateSetting('wifi_ssid', v)}
+                      />
+                      <Field
+                        label={lang === 'RU' ? 'Пароль Wi-Fi' : 'Wi-Fi password'}
+                        placeholder={settings.has_wifi_password ? '••••' : 'Введите пароль'}
+                        value={String(settings.wifi_password || '')}
+                        onChange={(v) => updateSetting('wifi_password', v)}
+                        secret
+                      />
+                      <Field
+                        label={lang === 'RU' ? 'IP сервера Джарвиса' : 'J.A.R.V.I.S. host IP'}
+                        value={String(settings.jarvis_host || '')}
+                        onChange={(v) => updateSetting('jarvis_host', v)}
+                      />
+                    </div>
+                    <div className="wakeword-row">
+                      <label className="field">
+                        <span>Wake word</span>
+                        <select value={String(settings.wake_word || 'Джарвис')} onChange={(e) => updateSetting('wake_word', e.target.value)}>
+                          <option value="Джарвис">Джарвис</option>
+                          <option value="Hey Jarvis">Hey Jarvis</option>
+                          <option value="OK Nabu">OK Nabu</option>
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span>
+                          {lang === 'RU' ? 'Чувствительность wake-word' : 'Sensitivity'}{' '}
+                          <b>{String(settings.wake_sensitivity || 85)}%</b>
+                        </span>
+                        <input
+                          type="range"
+                          min="0"
+                          max="100"
+                          value={Number(settings.wake_sensitivity || 85)}
+                          onChange={(e) => updateSetting('wake_sensitivity', Number(e.target.value))}
+                        />
+                      </label>
+                    </div>
+                  </Panel>
+                </div>
+
+                <aside className="flasher-side">
+                  <Panel title={lang === 'RU' ? 'Прошивка' : 'Firmware flash'} icon={Zap}>
+                    <div className="flash-summary">
+                      <div className="flash-chip">
+                        <Cpu size={20} />
+                      </div>
+                      <div>
+                        <strong>{board}</strong>
+                        <small>
+                          {flashInfo.firmware_available
+                            ? `${flashInfo.firmware_filename} · ${(flashInfo.firmware_size / 1024 / 1024).toFixed(2)} MB`
+                            : 'Нет собранного .bin на сервере'}
+                        </small>
+                      </div>
+                    </div>
+                    <div className="flash-progress-head">
+                      <span>{flashProgress === 100 ? 'Готово' : flashProgress ? 'Идёт прошивка…' : 'Готово к прошивке'}</span>
+                      <b>{flashProgress}%</b>
+                    </div>
+                    <div className="progress-track">
+                      <span style={{ width: `${flashProgress}%` }} />
+                    </div>
+                    <div className="flash-stage-list">
+                      {[
+                        lang === 'RU' ? 'Подключение чипа' : 'Connect chip',
+                        lang === 'RU' ? 'Запись образа' : 'Write firmware',
+                        lang === 'RU' ? 'Проверка' : 'Verify image',
+                        lang === 'RU' ? 'Перезагрузка' : 'Hard reset',
+                      ].map((item, i) => (
+                        <div className={flashProgress >= (i + 1) * 25 ? 'stage-done' : ''} key={item}>
+                          <span>{flashProgress >= (i + 1) * 25 ? <Check size={11} /> : i + 1}</span>
+                          {item}
+                        </div>
+                      ))}
+                    </div>
+                    <button className="flash-primary" onClick={() => void runFlash()} disabled={flashProgress > 0 && flashProgress < 100}>
+                      {flashProgress > 0 && flashProgress < 100 ? <LoaderCircle size={15} className="spin" /> : <Zap size={15} />}
+                      {flashProgress > 0 && flashProgress < 100 ? (lang === 'RU' ? 'Прошивка…' : 'Flashing…') : t.start}
+                    </button>
+                    {flashInfo.firmware_available && (
+                      <a
+                        className="download-button"
+                        href="/api/flash/firmware.factory.bin"
+                        download="jarvis-esp32s3.factory.bin"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        {lang === 'RU' ? 'Скачать .factory.bin' : 'Download .bin'} <ChevronDown size={14} />
+                      </a>
+                    )}
+                  </Panel>
+
+                  <Panel title={lang === 'RU' ? 'Serial консоль' : 'Serial console'} icon={Radio}>
+                    <div className="console-head">
+                      <span>
+                        <i /> LIVE OUTPUT
+                      </span>
+                      <button onClick={() => setSerialLog([])} aria-label="Очистить консоль">
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                    <div className="console-log" aria-live="polite">
+                      {serialLog.map((line, i) => (
+                        <p key={`${i}-${line}`}>
+                          <span>{line.slice(0, 10)}</span> {line.slice(10)}
+                        </p>
+                      ))}
+                    </div>
+                    <div className="console-footer">
+                      <span>460800 baud</span>
+                      <span>UTF-8</span>
+                    </div>
+                  </Panel>
+
+                  <div className="flasher-tip">
+                    <Lightbulb size={15} />
+                    <p>
+                      <strong>{lang === 'RU' ? 'Важно перед прошивкой' : 'Before you begin'}</strong>
+                      <br />
+                      {lang === 'RU'
+                        ? 'Используйте USB-кабель с передачей данных. Chrome разрешает Web Serial на localhost или HTTPS.'
+                        : 'Use a USB data cable. Chrome enables Web Serial on localhost or HTTPS.'}
+                    </p>
+                  </div>
+                </aside>
+              </div>
+            </>
+          )}
+
+          <footer className="page-footer">
+            <span>J.A.R.V.I.S. HOME INTELLIGENCE</span>
+            <span>
+              LOCAL FIRST <i /> PRIVATE BY DESIGN
+            </span>
+          </footer>
+        </main>
+      </div>
+
+      {toast && (
+        <div className="toast">
+          <span>
+            <Check size={14} />
+          </span>
+          {toast}
+          <button onClick={() => setToast('')} aria-label="Закрыть уведомление">
+            <X size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}

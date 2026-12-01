@@ -1,0 +1,24 @@
+{
+  "voice_name": "Jarvis (Vyacheslav Baranov - Iron Man)",
+  "tts_engine": "F5-TTS_RUSSIAN",
+  "base_model": "Misha24-10/F5-TTS_RUSSIAN",
+  "vocoder": "charactr/vocos-mel-24khz",
+  "reference_audio": "baranov_jarvis_reference.wav",
+  "reference_text": "Я перезагрузился, сэр. Мы подключены и готовы. Начинаю автоматическую сборку. Приблизительное время завершения пять часов.",
+  "sampling_rate": 24000,
+  "parameters": {
+    "speed": 1.06,
+    "nfe_steps": 24,
+    "cfg_strength": 2.0,
+    "pause_compression": {
+      "enabled": true,
+      "min_silence_len_ms": 200,
+      "silence_thresh_db": -35,
+      "target_silence_pad_ms": 120
+    }
+  },
+  "caching": {
+    "enabled": true,
+    "pre_render_common_commands": true
+  }
+}

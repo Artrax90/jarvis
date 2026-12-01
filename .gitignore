@@ -1,0 +1,38 @@
+# Secrets & local configs
+.env
+.env.*
+!.env.example
+firmware/secrets.yaml
+*.key
+*.pem
+
+# Runtime data & SQLite DBs
+brain/data/*
+!brain/data/.gitkeep
+tts-gateway/cache/*
+!tts-gateway/cache/.gitkeep
+data/
+*.db
+*.sqlite*
+
+# Firmware compiled binaries (may embed Wi-Fi secrets)
+firmware/.esphome/
+brain/firmware/*.bin
+!brain/firmware/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node / Next.js
+web-ui/node_modules/
+web-ui/.next/
+web-ui/out/
+npm-debug.log*
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,622 @@
+esphome:
+  name: esp32-s3-jarvis
+  friendly_name: "Джарвис Колонка"
+  platformio_options:
+    lib_ldf_mode: deep+
+  on_boot:
+    priority: -100
+    then:
+      - if:
+          condition:
+            lambda: "return !isnan(id(speaker_volume).state);"
+          then:
+            - media_player.volume_set:
+                id: va_media_player
+                volume: !lambda "return id(speaker_volume).state / 100.0f;"
+      - micro_wake_word.disable_model: wake_stop
+      - if:
+          condition:
+            lambda: "return !id(fallback_hey_jarvis).state;"
+          then:
+            - micro_wake_word.disable_model: wake_hey_jarvis
+            - micro_wake_word.enable_model: wake_ru_jarvis
+      - lambda: |-
+          if (!isnan(id(wake_cutoff).state)) {
+            id(wake_ru_jarvis)->set_probability_cutoff((uint8_t)roundf(id(wake_cutoff).state * 2.55f));
+          }
+      - micro_wake_word.start
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  cpu_frequency: 240MHZ
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_ESP32S3_DEFAULT_CPU_FREQ_240: "y"
+      CONFIG_ESP32S3_DATA_CACHE_64KB: "y"
+      CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
+      CONFIG_AUDIO_BOARD_CUSTOM: "y"
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  hardware_uart: UART0
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+  on_client_connected:
+    then:
+      - delay: 100ms
+      - micro_wake_word.disable_model: wake_stop
+      - if:
+          condition:
+            lambda: "return !id(fallback_hey_jarvis).state;"
+          then:
+            - micro_wake_word.disable_model: wake_hey_jarvis
+            - micro_wake_word.enable_model: wake_ru_jarvis
+      - lambda: |-
+          if (!isnan(id(wake_cutoff).state)) {
+            id(wake_ru_jarvis)->set_probability_cutoff((uint8_t)roundf(id(wake_cutoff).state * 2.55f));
+          }
+      - micro_wake_word.start
+  on_client_disconnected:
+    then:
+      - voice_assistant.stop
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: true
+  ap:
+    ssid: "ESP32-S3-Jarvis-Setup"
+    password: !secret ap_password
+
+captive_portal:
+
+button:
+  - platform: restart
+    name: Restart ESP32
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO0
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    name: "Кнопка BOOT"
+    on_press:
+      - if:
+          condition:
+            lambda: "return id(timer_ringing);"
+          then:
+            - script.execute: stop_timer_ringing
+            - delay: 100ms
+            - micro_wake_word.start
+          else:
+            - if:
+                condition:
+                  voice_assistant.is_running:
+                then:
+                  - voice_assistant.stop:
+                else:
+                  - micro_wake_word.stop:
+                  - media_player.speaker.play_on_device_media_file:
+                      id: va_media_player
+                      media_file: wake_sound
+                      announcement: true
+                  - delay: 420ms
+                  - voice_assistant.start:
+
+globals:
+  - id: timer_ringing
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: tts_started
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: mic_peak_window
+    type: int
+    restore_value: false
+    initial_value: "0"
+
+script:
+  - id: thinking_sound_delay
+    mode: restart
+    then:
+      - delay: 1300ms
+      - if:
+          condition:
+            lambda: "return !id(tts_started) && id(va).is_running() && !id(quiet_wake).state;"
+          then:
+            - media_player.speaker.play_on_device_media_file:
+                id: va_media_player
+                media_file: thinking_sound
+                announcement: true
+
+  - id: stop_timer_ringing
+    mode: single
+    then:
+      - globals.set:
+          id: timer_ringing
+          value: "false"
+      - script.stop: timer_ring_loop
+      - media_player.stop:
+          id: va_media_player
+          announcement: true
+      - light.turn_off: status_led
+      - micro_wake_word.disable_model: wake_stop
+      - if:
+          condition:
+            lambda: "return !id(fallback_hey_jarvis).state;"
+          then:
+            - micro_wake_word.disable_model: wake_hey_jarvis
+            - micro_wake_word.enable_model: wake_ru_jarvis
+          else:
+            - micro_wake_word.disable_model: wake_ru_jarvis
+            - micro_wake_word.enable_model: wake_hey_jarvis
+
+  - id: timer_ring_loop
+    mode: restart
+    then:
+      - repeat:
+          count: 20
+          then:
+            - if:
+                condition:
+                  lambda: "return !id(timer_ringing);"
+                then:
+                  - script.stop: timer_ring_loop
+            - light.turn_on:
+                id: status_led
+                red: 100%
+                green: 45%
+                blue: 0%
+                brightness: 60%
+            - media_player.speaker.play_on_device_media_file:
+                id: va_media_player
+                media_file: timer_finished_sound
+                announcement: true
+            - delay: 1400ms
+            - light.turn_off: status_led
+            - delay: 300ms
+      - globals.set:
+          id: timer_ringing
+          value: "false"
+
+# =========================
+# Встроенный RGB LED (GPIO48)
+# =========================
+light:
+  - platform: esp32_rmt_led_strip
+    rgb_order: GRB
+    pin: GPIO48
+    num_leds: 1
+    chipset: ws2812
+    id: status_led
+    name: "Status LED"
+
+# =========================
+# Громкость динамика (синхронизирована с media_player)
+# =========================
+number:
+  - platform: template
+    name: "Громкость колонки"
+    id: speaker_volume
+    icon: mdi:volume-high
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 70
+    restore_value: true
+    optimistic: true
+    on_value:
+      - if:
+          condition:
+            lambda: "return fabsf(id(va_media_player).volume - (x / 100.0f)) > 0.005f;"
+          then:
+            - media_player.volume_set:
+                id: va_media_player
+                volume: !lambda "return x / 100.0f;"
+
+  - platform: template
+    name: "Порог Джарвиса"
+    id: wake_cutoff
+    icon: mdi:tune-vertical
+    unit_of_measurement: "%"
+    min_value: 50
+    max_value: 96
+    step: 1
+    initial_value: 78
+    restore_value: true
+    optimistic: true
+    on_value:
+      - lambda: "id(wake_ru_jarvis)->set_probability_cutoff((uint8_t)roundf(x * 2.55f));"
+
+# =========================
+# MUTE
+# =========================
+switch:
+  - platform: template
+    name: "Тихий отклик"
+    id: quiet_wake
+    icon: mdi:bell-sleep
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  - platform: template
+    name: "Mute Microphone"
+    id: mute
+    optimistic: true
+    on_turn_on:
+      - micro_wake_word.stop
+      - voice_assistant.stop
+      - light.turn_off: status_led
+    on_turn_off:
+      - micro_wake_word.start
+
+  - platform: template
+    name: "Запасной Hey Jarvis"
+    id: fallback_hey_jarvis
+    icon: mdi:account-voice
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - micro_wake_word.disable_model: wake_ru_jarvis
+      - micro_wake_word.enable_model: wake_hey_jarvis
+    on_turn_off:
+      - micro_wake_word.disable_model: wake_hey_jarvis
+      - micro_wake_word.enable_model: wake_ru_jarvis
+
+# =========================
+# I2S Audio (точные пины пользователя)
+# =========================
+i2s_audio:
+  - id: i2s_in
+    i2s_lrclk_pin: GPIO3
+    i2s_bclk_pin: GPIO2
+
+  - id: i2s_out
+    i2s_lrclk_pin: GPIO6
+    i2s_bclk_pin: GPIO7
+
+microphone:
+  - platform: i2s_audio
+    id: va_mic
+    adc_type: external
+    i2s_audio_id: i2s_in
+    i2s_din_pin: GPIO4
+    channel: left
+    pdm: false
+    bits_per_sample: 32bit
+    correct_dc_offset: true
+    on_data:
+      - lambda: |-
+          if (id(va).is_running() || id(timer_ringing)) return;
+          const int32_t *samples = reinterpret_cast<const int32_t *>(x.data());
+          size_t count = x.size() / 4;
+          int32_t local_peak = 0;
+          for (size_t i = 0; i < count; i += 4) {
+            int32_t s = samples[i] >> 16;
+            if (s < 0) s = -s;
+            if (s > local_peak) local_peak = s;
+          }
+          if (local_peak > id(mic_peak_window)) {
+            id(mic_peak_window) = local_peak;
+          }
+
+sensor:
+  - platform: template
+    name: "Уровень шума в комнате"
+    id: ambient_noise_db
+    icon: mdi:ear-hearing
+    unit_of_measurement: "dBFS"
+    accuracy_decimals: 1
+    update_interval: never
+
+interval:
+  - interval: 2s
+    then:
+      - lambda: |-
+          int pk = id(mic_peak_window);
+          id(mic_peak_window) = 0;
+          if (!id(mute).state && !id(va).is_running() && !id(timer_ringing)) {
+            float db = pk > 0 ? 20.0f * log10f((float)pk / 32767.0f) : -90.0f;
+            id(ambient_noise_db).publish_state(db);
+          }
+
+speaker:
+  - platform: i2s_audio
+    id: hw_speaker
+    dac_type: external
+    i2s_audio_id: i2s_out
+    i2s_dout_pin: GPIO8
+    i2s_mode: primary
+    channel: mono
+    bits_per_sample: 16bit
+    sample_rate: 48000
+    buffer_duration: 100ms
+    timeout: 500ms
+
+  - platform: mixer
+    id: mixing_speaker
+    output_speaker: hw_speaker
+    task_stack_in_psram: true
+    source_speakers:
+      - id: announcement_mixing_input
+        timeout: never
+      - id: media_mixing_input
+        timeout: never
+
+  - platform: resampler
+    id: announcement_resampling_input
+    output_speaker: announcement_mixing_input
+    task_stack_in_psram: true
+    taps: 16
+    filters: 16
+
+  - platform: resampler
+    id: media_resampling_input
+    output_speaker: media_mixing_input
+    task_stack_in_psram: true
+    taps: 16
+    filters: 16
+
+media_player:
+  - platform: speaker
+    id: va_media_player
+    name: "Колонка"
+    task_stack_in_psram: true
+    volume_min: 0.55
+    volume_max: 0.96
+    volume_initial: 0.70
+    announcement_pipeline:
+      speaker: announcement_resampling_input
+      format: FLAC
+      sample_rate: 48000
+      num_channels: 1
+    media_pipeline:
+      speaker: media_resampling_input
+      format: FLAC
+      sample_rate: 48000
+      num_channels: 1
+    files:
+      - id: wake_sound
+        file: sounds/wake.wav
+      - id: timer_finished_sound
+        file: sounds/timer_finished.wav
+      - id: thinking_sound
+        file: sounds/thinking.wav
+    on_announcement:
+      - mixer_speaker.apply_ducking:
+          id: media_mixing_input
+          decibel_reduction: 22
+          duration: 0.15s
+    on_state:
+      - if:
+          condition:
+            lambda: "return id(va_media_player).state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING && !id(va).is_running();"
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_mixing_input
+                decibel_reduction: 0
+                duration: 0.4s
+    on_volume:
+      - if:
+          condition:
+            lambda: "return fabsf(id(speaker_volume).state - roundf(x * 100.0f)) >= 0.5f;"
+          then:
+            - number.set:
+                id: speaker_volume
+                value: !lambda "return roundf(x * 100.0f);"
+
+# =========================
+# Wake Word («Джарвис» + резервный Hey Jarvis на чипе)
+# =========================
+micro_wake_word:
+  microphone:
+    microphone: va_mic
+    gain_factor: 2
+  stop_after_detection: false
+  models:
+    - id: wake_ru_jarvis
+      model: models/ru_jarvis_mww.json
+      probability_cutoff: 0.78
+      sliding_window_size: 3
+    - id: wake_hey_jarvis
+      model: github://esphome/micro-wake-word-models/models/v2/hey_jarvis.json@main
+    - id: wake_stop
+      model: models/stop.json
+      internal: true
+      probability_cutoff: 0.58
+      sliding_window_size: 4
+
+  on_wake_word_detected:
+    then:
+      - if:
+          condition:
+            lambda: 'return wake_word == "Stop" || wake_word == "stop";'
+          then:
+            - logger.log: "On-device STOP barge-in triggered!"
+            - script.execute: stop_timer_ringing
+            - media_player.stop:
+                id: va_media_player
+                announcement: true
+            - voice_assistant.stop:
+            - micro_wake_word.disable_model: wake_stop
+            - if:
+                condition:
+                  lambda: "return !id(fallback_hey_jarvis).state;"
+                then:
+                  - micro_wake_word.disable_model: wake_hey_jarvis
+                  - micro_wake_word.enable_model: wake_ru_jarvis
+                else:
+                  - micro_wake_word.disable_model: wake_ru_jarvis
+                  - micro_wake_word.enable_model: wake_hey_jarvis
+            - light.turn_off: status_led
+            - delay: 250ms
+            - micro_wake_word.start
+          else:
+            - if:
+                condition:
+                  lambda: "return id(timer_ringing);"
+                then:
+                  - script.execute: stop_timer_ringing
+                  - delay: 100ms
+                  - micro_wake_word.start
+                else:
+                  - micro_wake_word.stop
+                  - light.turn_on:
+                      id: status_led
+                      red: 0%
+                      green: 60%
+                      blue: 100%
+                      brightness: 40%
+                  - if:
+                      condition:
+                        lambda: "return !id(quiet_wake).state;"
+                      then:
+                        - media_player.speaker.play_on_device_media_file:
+                            id: va_media_player
+                            media_file: wake_sound
+                            announcement: true
+                        - delay: 420ms
+                  - voice_assistant.start:
+                      wake_word: !lambda return wake_word;
+
+# =========================
+# Voice Assistant
+# =========================
+voice_assistant:
+  id: va
+  microphone:
+    microphone: va_mic
+    gain_factor: 3
+  media_player: va_media_player
+  noise_suppression_level: 2
+  volume_multiplier: 4.0
+
+  on_listening:
+    then:
+      - globals.set:
+          id: tts_started
+          value: "false"
+      - mixer_speaker.apply_ducking:
+          id: media_mixing_input
+          decibel_reduction: 22
+          duration: 0.15s
+      - light.turn_on:
+          id: status_led
+          red: 0%
+          green: 100%
+          blue: 100%
+          brightness: 50%
+
+  on_stt_end:
+    then:
+      - script.execute: thinking_sound_delay
+
+  on_tts_start:
+    then:
+      - globals.set:
+          id: tts_started
+          value: "true"
+      - script.stop: thinking_sound_delay
+      - light.turn_on:
+          id: status_led
+          red: 0%
+          green: 100%
+          blue: 30%
+          brightness: 40%
+      - micro_wake_word.disable_model: wake_ru_jarvis
+      - micro_wake_word.disable_model: wake_hey_jarvis
+      - micro_wake_word.enable_model: wake_stop
+      - micro_wake_word.start
+
+  on_timer_started:
+    then:
+      - logger.log:
+          format: "Timer started: %s (%lu s left)"
+          args: ["timer.name.c_str()", "(unsigned long) timer.seconds_left"]
+
+  on_timer_cancelled:
+    then:
+      - script.execute: stop_timer_ringing
+      - logger.log: "Timer cancelled"
+
+  on_timer_finished:
+    then:
+      - logger.log: "Timer finished!"
+      - globals.set:
+          id: timer_ringing
+          value: "true"
+      - micro_wake_word.disable_model: wake_ru_jarvis
+      - micro_wake_word.disable_model: wake_hey_jarvis
+      - micro_wake_word.enable_model: wake_stop
+      - micro_wake_word.start
+      - script.execute: timer_ring_loop
+
+  on_end:
+    then:
+      - script.stop: thinking_sound_delay
+      - micro_wake_word.disable_model: wake_stop
+      - if:
+          condition:
+            lambda: "return !id(fallback_hey_jarvis).state;"
+          then:
+            - micro_wake_word.disable_model: wake_hey_jarvis
+            - micro_wake_word.enable_model: wake_ru_jarvis
+          else:
+            - micro_wake_word.disable_model: wake_ru_jarvis
+            - micro_wake_word.enable_model: wake_hey_jarvis
+      - if:
+          condition:
+            lambda: "return !id(timer_ringing);"
+          then:
+            - light.turn_off: status_led
+      - wait_until:
+          not:
+            voice_assistant.is_running
+      - mixer_speaker.apply_ducking:
+          id: media_mixing_input
+          decibel_reduction: 0
+          duration: 0.4s
+      - micro_wake_word.start
+
+  on_error:
+    then:
+      - script.stop: thinking_sound_delay
+      - micro_wake_word.disable_model: wake_stop
+      - if:
+          condition:
+            lambda: "return !id(fallback_hey_jarvis).state;"
+          then:
+            - micro_wake_word.disable_model: wake_hey_jarvis
+            - micro_wake_word.enable_model: wake_ru_jarvis
+          else:
+            - micro_wake_word.disable_model: wake_ru_jarvis
+            - micro_wake_word.enable_model: wake_hey_jarvis
+      - mixer_speaker.apply_ducking:
+          id: media_mixing_input
+          decibel_reduction: 0
+          duration: 0.3s
+      - light.turn_on:
+          id: status_led
+          red: 100%
+          green: 0%
+          blue: 0%
+          brightness: 60%
+      - delay: 1s
+      - light.turn_off: status_led
+      - micro_wake_word.start
