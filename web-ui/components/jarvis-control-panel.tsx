@@ -1960,6 +1960,8 @@ export default function JarvisControlPanel() {
                             } else {
                               notify(res.error || 'Enroll failed')
                             }
+                          } catch (err) {
+                            notify(err instanceof Error ? err.message : 'Ошибка сохранения профиля')
                           } finally {
                             setEnrollBusy(false)
                           }
