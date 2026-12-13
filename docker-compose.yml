@@ -35,14 +35,10 @@ services:
       - STRESS_DICT_PATH=/app/stress_dict.zlib
       - PIPER_HOST=127.0.0.1
       - PIPER_PORT=10201
-      - KOKORO_HOST=127.0.0.1
-      - KOKORO_PORT=10205
-      - KOKORO_VOICE=bm_george
       - SERVER_PORT=10200
       - API_PORT=10202
     depends_on:
       - wyoming-piper
-      - wyoming-kokoro
 
   wyoming-piper:
     image: rhasspy/wyoming-piper:latest
@@ -67,16 +63,6 @@ services:
       - "0.44"
       - --noise-w
       - "0.36"
-
-  wyoming-kokoro:
-    image: nordwestt/kokoro-wyoming:latest
-    container_name: wyoming-kokoro
-    restart: unless-stopped
-    ports:
-      - "10205:10210"
-    command:
-      - --uri
-      - tcp://0.0.0.0:10210
 
   wyoming-gigaam:
     image: yusinv/wyoming-gigaam:latest
@@ -105,7 +91,7 @@ services:
       - ./data/ollama:/root/.ollama
       - ./ollama:/models:ro
     environment:
-      - OLLAMA_KEEP_ALIVE=24h
+      - OLLAMA_KEEP_ALIVE=5m
       - OLLAMA_NUM_PARALLEL=1
       - OLLAMA_MAX_LOADED_MODELS=1
       - OLLAMA_NUM_THREADS=6

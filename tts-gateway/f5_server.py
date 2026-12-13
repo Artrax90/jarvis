@@ -36,9 +36,6 @@ CACHE_DIR = Path(os.environ.get("CACHE_DIR", "/app/cache"))
 VOICEPACK_DIR = Path(os.environ.get("VOICEPACK_DIR", "/app/voicepack"))
 PIPER_HOST = os.environ.get("PIPER_HOST", "127.0.0.1")
 PIPER_PORT = int(os.environ.get("PIPER_PORT", "10201"))
-KOKORO_HOST = os.environ.get("KOKORO_HOST", "127.0.0.1")
-KOKORO_PORT = int(os.environ.get("KOKORO_PORT", "10205"))
-KOKORO_VOICE = os.environ.get("KOKORO_VOICE", "bm_george")
 SERVER_PORT = int(os.environ.get("SERVER_PORT", "10200"))
 API_PORT = int(os.environ.get("API_PORT", "10202"))
 CUSTOM_PRON_PATH = CACHE_DIR / "custom_pronunciations.json"
@@ -247,7 +244,7 @@ def put_acute_stress(text: str) -> str:
     if acc is not None and re.search(r"[а-яА-ЯёЁ]", text):
         try:
             accented = acc.process_all(text)
-            accented = re.sub(r"\+([аеиоуыэюяАЕИОУЫЭЮЯёЁ])", r"\1\u0301", accented)
+            accented = re.sub(r"\+([аеиоуыэюяАЕИОУЫЭЮЯёЁ])", lambda m: m.group(1) + "\u0301", accented)
             text = re.sub(r"([ёЁ])\u0301", r"\1", accented)
         except Exception as e:
             logger.warning(f"RUAccent process_all failed: {e}")
@@ -727,66 +724,13 @@ async def _wyoming_tts_raw(host: str, port: int, text: str, voice_name: str) -> 
     return all_pcm, sr, channels, width
 
 
-_EN_SEGMENT_RE = re.compile(
-    r'(?:[«"]([A-Za-z][A-Za-z0-9\s,\'’!?.-]{1,120})[»"]|\b([A-Za-z][A-Za-z0-9\'-]*(?:\s+[A-Za-z][A-Za-z0-9\'-]*)+)\b)'
-)
-
-
 async def synthesize_piper(text: str) -> tuple[bytes, int, int, int]:
+    """Synthesize Russian/mixed text cleanly via Baranov Piper."""
     try:
-        matches = list(_EN_SEGMENT_RE.finditer(text))
-        if not matches:
-            stressed_text = put_acute_stress(text)
-            return await _wyoming_tts_raw(PIPER_HOST, PIPER_PORT, stressed_text, "ru_RU-baranov-medium")
-
-        # Bilingual pipeline: Russian parts via Baranov Piper + English phrases via British Kokoro
-        parts: list[tuple[str, str]] = []
-        pos = 0
-        for m in matches:
-            if m.start() > pos:
-                ru_piece = text[pos : m.start()].strip()
-                if ru_piece:
-                    parts.append(("ru", ru_piece))
-            en_piece = (m.group(1) or m.group(2) or "").strip()
-            if en_piece:
-                parts.append(("en", en_piece))
-            pos = m.end()
-        if pos < len(text):
-            tail = text[pos:].strip()
-            if tail:
-                parts.append(("ru", tail))
-
-        target_sr = 22050
-        stitched: list[np.ndarray] = []
-        for idx, (lang_tag, piece) in enumerate(parts):
-            if lang_tag == "ru":
-                pcm, sr, _, _ = await _wyoming_tts_raw(PIPER_HOST, PIPER_PORT, put_acute_stress(piece), "ru_RU-baranov-medium")
-            else:
-                try:
-                    pcm, sr, _, _ = await _wyoming_tts_raw(KOKORO_HOST, KOKORO_PORT, piece, KOKORO_VOICE)
-                except Exception as ke:
-                    logger.warning(f"Kokoro fallback to Piper for '{piece}': {ke}")
-                    pcm, sr, _, _ = await _wyoming_tts_raw(PIPER_HOST, PIPER_PORT, piece, "ru_RU-baranov-medium")
-            if not pcm:
-                continue
-            arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
-            if sr != target_sr and len(arr) > 0:
-                g = int(np.gcd(sr, target_sr))
-                arr = scipy.signal.resample_poly(arr, target_sr // g, sr // g)
-            if lang_tag == "en" and len(arr) > 0:
-                # Match Kokoro RMS cleanly to Piper level
-                pk = float(np.max(np.abs(arr))) or 1.0
-                arr = arr * min(1.3, 14000.0 / pk)
-            if idx > 0 and stitched:
-                stitched.append(np.zeros(int(0.08 * target_sr), dtype=np.float32))
-            stitched.append(arr)
-
-        if not stitched:
-            return bytearray(), target_sr, 1, 2
-        merged = np.clip(np.concatenate(stitched), -32767, 32767).astype(np.int16)
-        return bytearray(merged.tobytes()), target_sr, 1, 2
+        stressed_text = put_acute_stress(text)
+        return await _wyoming_tts_raw(PIPER_HOST, PIPER_PORT, stressed_text, "ru_RU-baranov-medium")
     except Exception as e:
-        logger.error(f"Piper/Kokoro error: {e}")
+        logger.error(f"Piper error: {e}")
         return bytearray(), 22050, 1, 2
 
 class JarvisGatewayHandler(AsyncEventHandler):
