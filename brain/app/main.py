@@ -5,29 +5,34 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import hashlib
 import hmac
+import io
+import json
 import logging
 import os
 import random
 import re
 import shutil
 import time
+import wave
 
 import aiohttp
 from fastapi import FastAPI, Request, Response
+try:
+    from shazamio import Shazam
+except Exception:
+    Shazam = None
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .db import JarvisDB
-from .memory_ai import backfill_missing_embeddings, embed_text, enrich_manual_memory, extract_and_store_memory
+from .memory_ai import backfill_missing_embeddings, consolidate_memories, embed_text, enrich_manual_memory, extract_and_store_memory, llm_generate_text
 from .ui_page import DASHBOARD_HTML
 from .web_api import (
-    GEMINI_PROXY,
     detect_telegram_chat_id,
     fetch_home_snapshot,
     fetch_proxmox_host_info,
     find_firmware_binary,
-    get_effective_secret,
     get_public_settings,
     list_server_serial_ports,
     save_public_settings,
@@ -56,10 +61,20 @@ from .features_ext import (
     get_now_playing,
 )
 from .server_inspector import inspect_remote_server, parse_server_intent
-from .skills_engine import create_skill_from_prompt, delete_skill_file, match_and_execute_skill
+from urllib.parse import quote as _url_quote
+from .skills_engine import (
+    FLASH_URL,
+    GEMINI_API_KEY,
+    GEMINI_PROXY,
+    create_skill_from_prompt,
+    delete_skill_file,
+    execute_skill_by_ref,
+    match_and_execute_skill,
+)
 from .speaker_id import SpeakerIdentifier
 from .tg_gateway import JarvisTelegramGateway
 from .wyoming_tee import AudioStatsTracker, start_wyoming_tee
+from .yt_music import VALID_VID_RE, yt_music
 
 logging.basicConfig(
     level=logging.INFO,
@@ -147,9 +162,31 @@ class ProcessResponse(BaseModel):
 
 STOP_FOLLOWUP_RE = re.compile(
     r"^(?:стоп(?:\s+стоп)?|стопэ|сто|отмена|отменить|спасибо|благодарю|вс[её]|хватит|отбой|пока|"
-    r"молчи|замолчи|помолчи|тихо|хорошо|ок|ладно|понятно|нет\s+спасибо|ничего(?:\s+не\s+надо)?|забудь|"
-    r"(?:спасибо|вс[её])[\s,]+(?:стоп|хватит|вс[её]|отбой|спасибо)|(?:стоп|хватит|вс[её])[\s,]+спасибо)[!?.]*$"
+    r"молчи|замолчи|помолчи|тихо|остановись|перестань|достаточно|заткнись|"
+    r"хорошо|ок|ладно|понятно|нет\s+спасибо|ничего(?:\s+не\s+надо)?|забудь|"
+    r"(?:(?:вс[её]|ок|ладно|хорошо|ну)[\s,]+)*(?:спасибо|благодарю)[\s,]+(?:стоп|хватит|вс[её]|отбой|тихо)|"
+    r"(?:стоп|хватит|вс[её])[\s,]+(?:спасибо|хватит))[!?.]*$"
 )
+
+_STOP_CORE_RE = re.compile(
+    r"^(?:стоп(?:\s+стоп)?|стопэ|сто|отмена|отменить|хватит|отбой|молчи|замолчи|помолчи|тихо|остановись|перестань|достаточно|заткнись)$"
+)
+_STOP_CONTEXT_EXCLUDE_RE = re.compile(
+    r"\b(таймер\w*|будильник\w*|свет\w*|подсветк\w*|лент\w*|телевизор\w*|кондиционер\w*|увлажнител\w*|пылесос\w*|музык\w*|радио|трек\w*|песн\w*|фильм\w*|истор\w*|сказк\w*)\b"
+)
+
+
+def _is_explicit_stop_phrase(t_clean: str) -> bool:
+    s = re.sub(r"[^\w\sа-яё]", " ", t_clean.lower()).strip()
+    if not s or _STOP_CONTEXT_EXCLUDE_RE.search(s):
+        return False
+    stripped = re.sub(
+        r"\b(?:джарвис|пожалуйста|вс[её]|спасибо|благодарю|ладно|хорошо|ок|ну|да|ага)\b",
+        " ",
+        s,
+    )
+    stripped = " ".join(stripped.split())
+    return bool(stripped and _STOP_CORE_RE.fullmatch(stripped))
 
 NOISE_FILLER_RE = re.compile(
     r"^(?:ага|угу|ну|эм|мм+|ой|ээ+|да\s+нет|так|ну\s+вот|погоди|подожди|секунду)[!?.]*$"
@@ -520,13 +557,16 @@ def _handle_focus_mode(text_low: str, sat: str, mp: str) -> tuple[str, bool] | N
 
 
 def _handle_cinema_mode(text_low: str) -> tuple[str, str] | None:
-    if not re.search(r"\b(режим\w*\s+кино|кинорежим\w*|мы\s+смотрим\s+(?:фильм|кино)|смотрим\s+(?:фильм|кино))\b", text_low):
+    if not re.search(
+        r"\b(режим\w*\s+(?:кино|сериал\w*)|кинорежим\w*|мы\s+смотрим\s+(?:фильм|кино|сериал\w*)|смотрим\s+(?:фильм|кино|сериал\w*))\b",
+        text_low,
+    ):
         return None
     if re.search(r"\b(выключ\w*|отключ\w*|отмен\w*|закончили)\b", text_low):
         db.set_setting("cinema_mode", "0")
-        return ("Режим кино отключил. Если что — я на связи.", "off")
+        return ("Режим кино отключил, порог срабатывания вернул к обычному. Я на связи.", "off")
     db.set_setting("cinema_mode", "1")
-    return ("Включаю режим кино. Приглушаю свет и не буду отвлекать уведомлениями.", "on")
+    return ("Включаю режим кино. Поднимаю порог срабатывания до 91%, приглушаю свет и откладываю уведомления.", "on")
 
 
 def _normalize_habit_name(raw: str) -> str:
@@ -681,10 +721,27 @@ class SkillCreatePayload(BaseModel):
     prompt: str
 
 
+class SkillExecutePayload(BaseModel):
+    skill: str
+    query: str = ""
+
+
+class SkillManagePayload(BaseModel):
+    skill: str
+    action: str = "toggle"
+
+
+class ImaginePayload(BaseModel):
+    prompt: str
+    caption: str = ""
+    send_telegram: bool = True
+    dry_run: bool = False
+
+
 async def _handle_skills_voice(text: str, text_low: str) -> str | None:
     # 1. Create a new self-coded Python skill
     if re.match(
-        r"^(?:пожалуйста\s+|джарвис\s+)?(?:(?:напиши|создай|добавь|сделай|сгенерируй)\s+(?:себе\s+|новый\s+)*(?:навык|скилл)|научись)\b",
+        r"^(?:пожалуйста\s+|джарвис\s+)?(?:(?:напиши|создай|добавь|сделай|сгенерируй)\s+(?:себе\s+|новый\s+|новое\s+|новую\s+)*(?:навык|скилл|умени[ея]|способност[ьи]|функци[юя]|модул[ья])|научись)\b",
         text_low,
     ):
         async def _tg_cb(msg: str) -> None:
@@ -694,15 +751,20 @@ async def _handle_skills_voice(text: str, text_low: str) -> str | None:
         return reply
 
     # 2. List skills
-    if re.search(r"\b(какие|список|покажи|перечисли)\s+(?:у\s+тебя\s+|тво[их]+\s+|есть\s+)*(?:навык\w*|скилл\w*)\b", text_low):
+    if re.search(
+        r"\b(какие|список|покажи|перечисли)\s+(?:у\s+тебя\s+|тво[их]+\s+|есть\s+)*(?:навык\w*|скилл\w*|умени\w*|способност\w*)\b",
+        text_low,
+    ):
         skills = db.list_skills()
         if not skills:
-            return "Самописных навыков пока нет. Можете сказать: напиши себе навык — и я добавлю новый."
+            return "Самописных навыков пока нет. Можете сказать: напиши себе навык или умение — и я добавлю новый."
         names = [f"{s['title']}{' (выкл)' if not s['enabled'] else ''}" for s in skills[:6]]
         return f"Мои навыки: {', '.join(names)}."
 
     # 3. Rollback / Delete / Toggle skills
-    if re.search(r"\b(откати|удали|убери|отключи|выключи|включи)\b", text_low) and re.search(r"\b(навык\w*|скилл\w*)\b", text_low):
+    if re.search(r"\b(откати|удали|убери|отключи|выключи|включи)\b", text_low) and re.search(
+        r"\b(навык\w*|скилл\w*|умени\w*|способност\w*)\b", text_low
+    ):
         skills = db.list_skills()
         if not skills:
             return "У меня пока нет ни одного самописного навыка."
@@ -712,7 +774,7 @@ async def _handle_skills_voice(text: str, text_low: str) -> str | None:
             target_sk = skills[0]
         else:
             kw = re.sub(
-                r"\b(пожалуйста|джарвис|откати|удали|убери|отключи|выключи|включи|навык\w*|скилл\w*|свой|мой)\b",
+                r"\b(пожалуйста|джарвис|откати|удали|убери|отключи|выключи|включи|навык\w*|скилл\w*|умени\w*|способност\w*|свой|своё|мой)\b",
                 " ",
                 text_low,
             )
@@ -849,8 +911,8 @@ async def ui_state() -> dict:
             "enabled": db.get_setting("adaptive_wake_enabled", "1") == "1",
             "playing": scheduler.is_music_playing,
             "active_cutoff": scheduler.current_wake_cutoff,
-            "base_cutoff": int(float(db.get_setting("wake_base_cutoff", "78") or 78)),
-            "music_cutoff": int(float(db.get_setting("wake_music_cutoff", "68") or 68)),
+            "base_cutoff": int(float(db.get_setting("wake_base_cutoff", "86") or 86)),
+            "music_cutoff": int(float(db.get_setting("wake_music_cutoff", "80") or 80)),
         },
         "voice_profiles": db.list_voice_profiles(include_embedding=False),
         "guest_guard": db.get_setting("guest_guard", "1") == "1",
@@ -968,6 +1030,16 @@ class MediaControlPayload(BaseModel):
     volume_pct: int | None = None
 
 
+class YtPlayPayload(BaseModel):
+    query: str = ""
+    entity_id: str | None = None
+
+
+class YtStopPayload(BaseModel):
+    stop_player: bool = False
+    entity_id: str | None = None
+
+
 class IntercomSpeakPayload(BaseModel):
     text: str
 
@@ -996,6 +1068,74 @@ async def api_media_control(req: MediaControlPayload) -> dict:
     res["media"] = await get_now_playing(scheduler)
     res["liked_tracks"] = db.list_liked_tracks(limit=20)
     return res
+
+
+@app.get("/media/yt/file/{video_id}.mp3")
+async def media_yt_file(video_id: str):
+    if not VALID_VID_RE.match(video_id or ""):
+        return Response(status_code=400, content="Invalid video_id")
+    try:
+        path = await yt_music.ensure_track_mp3(video_id)
+    except Exception as e:
+        _LOGGER.warning("media_yt_file failed for %s: %s", video_id, e)
+        return Response(status_code=502, content=f"Audio fetch failed: {e}")
+    return FileResponse(str(path), media_type="audio/mpeg", filename=f"{video_id}.mp3")
+
+
+@app.get("/media/yt/status")
+@app.get("/api/media/yt/status")
+async def media_yt_status() -> dict:
+    return {"ok": True, **yt_music.status()}
+
+
+@app.get("/media/yt/search")
+@app.get("/api/media/yt/search")
+async def media_yt_search(q: str = "", limit: int = 6) -> dict:
+    tracks = await yt_music.search_tracks(q, db=db, limit=max(1, min(20, limit)))
+    return {"ok": True, "count": len(tracks), "tracks": tracks}
+
+
+@app.post("/media/yt/play")
+@app.post("/api/media/yt/play")
+async def media_yt_play(req: YtPlayPayload) -> dict:
+    return await yt_music.play_query(req.query, scheduler, db, entity_id=req.entity_id)
+
+
+@app.post("/media/yt/next")
+@app.post("/api/media/yt/next")
+async def media_yt_next() -> dict:
+    return await yt_music.play_next(scheduler, db)
+
+
+@app.post("/media/yt/prev")
+@app.post("/api/media/yt/prev")
+async def media_yt_prev() -> dict:
+    return await yt_music.play_prev(scheduler, db)
+
+
+@app.post("/media/yt/stop")
+@app.post("/api/media/yt/stop")
+async def media_yt_stop(req: YtStopPayload | None = None) -> dict:
+    yt_eid = yt_music.entity_id
+    yt_music.stop()
+    if req and req.stop_player:
+        eid = (req.entity_id or "").strip() or yt_eid or DEFAULT_MEDIA_PLAYER
+        await scheduler._ha_post("/api/services/media_player/media_stop", {"entity_id": eid})
+    return {"ok": True, "speech": "Остановил музыку.", **yt_music.status()}
+
+
+@app.post("/media/yt/pause")
+@app.post("/api/media/yt/pause")
+async def media_yt_pause() -> dict:
+    yt_music.set_paused(True)
+    return {"ok": True, **yt_music.status()}
+
+
+@app.post("/media/yt/resume")
+@app.post("/api/media/yt/resume")
+async def media_yt_resume() -> dict:
+    yt_music.set_paused(False)
+    return {"ok": True, **yt_music.status()}
 
 
 @app.post("/api/intercom/speak")
@@ -1115,8 +1255,8 @@ def _build_analytics_payload() -> dict:
             "enabled": db.get_setting("adaptive_wake_enabled", "1") == "1",
             "playing": scheduler.is_music_playing,
             "active_cutoff": scheduler.current_wake_cutoff,
-            "base_cutoff": int(float(db.get_setting("wake_base_cutoff", "78") or 78)),
-            "music_cutoff": int(float(db.get_setting("wake_music_cutoff", "68") or 68)),
+            "base_cutoff": int(float(db.get_setting("wake_base_cutoff", "86") or 86)),
+            "music_cutoff": int(float(db.get_setting("wake_music_cutoff", "80") or 80)),
         },
     }
 
@@ -1183,31 +1323,6 @@ def internal_turn_telemetry(req: TurnTelemetryPayload) -> dict:
     return {"ok": True}
 
 
-@app.post("/internal/gemini")
-async def internal_gemini_proxy(request: Request) -> Response:
-    """Forward Gemini generateContent requests from ha-agent using Web UI key and proxy."""
-    api_key = get_effective_secret(db, "llm_api_key")
-    if not api_key:
-        return JSONResponse({"error": "llm_api_key_not_configured"}, status_code=503)
-    model = (db.get_setting("llm_model", "") or "gemini-flash-lite-latest").strip()
-    proxy_mode = (db.get_setting("proxy_mode", "direct") or "direct").strip()
-    proxy_url = ((db.get_setting("proxy_url", "") or GEMINI_PROXY or "").strip() or None) if proxy_mode != "direct" else None
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    raw_body = await request.body()
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10.0)) as session:
-            async with session.post(
-                url,
-                data=raw_body,
-                proxy=proxy_url,
-                headers={"Content-Type": "application/json", "Connection": "close"},
-            ) as resp:
-                txt = await resp.text()
-                return Response(content=txt, status_code=resp.status, media_type="application/json")
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=502)
-
-
 @app.post("/ui/calendar")
 @app.post("/api/ui/calendar")
 def ui_set_calendar(req: CalendarConfigRequest) -> dict:
@@ -1246,6 +1361,7 @@ async def ui_set_modes(req: UiModesRequest) -> dict:
             db.set_setting("dnd_off_override", "0")
 
     await scheduler.sync_quiet_wake(scheduler.is_night_active())
+    await scheduler._tick_adaptive_wake(time.time(), force=True)
     return {
         "ok": True,
         "night_mode": scheduler.is_night_active(),
@@ -1280,6 +1396,8 @@ def ui_memory_delete(mem_id: int) -> dict:
 @app.post("/ui/alarms")
 @app.post("/api/ui/alarms")
 def ui_alarm_create(req: AlarmCreateRequest) -> dict:
+    from .scheduler import DEFAULT_MEDIA_PLAYER, DEFAULT_SATELLITE
+
     hhmm = req.time_hhmm.strip()
     if not re.match(r"^\d{1,2}:\d{2}$", hhmm):
         return {"ok": False, "error": "Формат времени ЧЧ:ММ"}
@@ -1287,13 +1405,7 @@ def ui_alarm_create(req: AlarmCreateRequest) -> dict:
     if not (0 <= h <= 23 and 0 <= m <= 59):
         return {"ok": False, "error": "Некорректное время"}
     norm = f"{h:02d}:{m:02d}"
-    aid = db.add_alarm(
-        norm,
-        req.weekdays.strip(),
-        req.label.strip() or "Будильник",
-        scheduler.get_default_satellite(),
-        scheduler.get_default_media_player(),
-    )
+    aid = db.add_alarm(norm, req.weekdays.strip(), req.label.strip() or "Будильник", DEFAULT_SATELLITE, DEFAULT_MEDIA_PLAYER)
     return {"ok": True, "id": aid, "time_hhmm": norm}
 
 
@@ -1313,14 +1425,11 @@ def ui_alarm_delete(alarm_id: int) -> dict:
 @app.post("/ui/reminders")
 @app.post("/api/ui/reminders")
 def ui_reminder_create(req: ReminderCreateRequest) -> dict:
+    from .scheduler import DEFAULT_MEDIA_PLAYER, DEFAULT_SATELLITE
+
     mins = max(1, min(10080, int(req.minutes)))
     trig = time.time() + mins * 60
-    rid = db.add_reminder(
-        trig,
-        req.text.strip(),
-        scheduler.get_default_satellite(),
-        scheduler.get_default_media_player(),
-    )
+    rid = db.add_reminder(trig, req.text.strip(), DEFAULT_SATELLITE, DEFAULT_MEDIA_PLAYER)
     return {"ok": True, "id": rid}
 
 
@@ -1369,6 +1478,344 @@ def delete_skill_api(skill_id: int) -> dict:
     return {"ok": False}
 
 
+@app.post("/skills/execute")
+@app.post("/api/skills/execute")
+async def execute_skill_api(req: SkillExecutePayload) -> dict:
+    ok, res, sk = await execute_skill_by_ref(req.skill, req.query, db)
+    return {
+        "ok": ok,
+        "result": res,
+        "skill": {"id": sk["id"], "slug": sk["slug"], "title": sk["title"]} if sk else None,
+    }
+
+
+@app.post("/skills/manage")
+@app.post("/api/skills/manage")
+def manage_skill_api(req: SkillManagePayload) -> dict:
+    ref = str(req.skill or "").strip().lower()
+    action = str(req.action or "toggle").strip().lower()
+    skills = db.list_skills()
+    target = None
+    for sk in skills:
+        if str(sk["id"]) == ref or sk["slug"].lower() == ref or ref in sk["title"].lower():
+            target = sk
+            break
+    if not target:
+        return {"ok": False, "message": f"Навык «{req.skill}» не найден."}
+    if action == "delete":
+        slug = db.delete_skill_by_id(target["id"])
+        if slug:
+            delete_skill_file(slug)
+        return {"ok": True, "action": "delete", "message": f"Навык «{target['title']}» удалён."}
+    updated = db.toggle_skill(target["id"])
+    state_ru = "включён" if (updated and updated.get("enabled")) else "выключен"
+    return {"ok": True, "action": "toggle", "skill": updated, "message": f"Навык «{target['title']}» {state_ru}."}
+
+
+async def _translate_image_prompt(prompt: str) -> str:
+    txt = str(prompt or "").strip()
+    if not txt or (all(ord(c) < 128 for c in txt) and len(txt.split()) >= 3):
+        return txt
+    t_prompt = (
+        "Translate and expand slightly into a concise English image generation prompt "
+        "(max 25 words, no quotes, only the prompt): " + txt
+    )
+    out = await llm_generate_text(t_prompt, json_mode=False, max_tokens=60, temperature=0.2, timeout_sec=6.0)
+    return out.strip().strip('"').strip("'") if out else txt
+
+
+async def _generate_image_bytes(prompt_en: str) -> bytes | None:
+    enc = _url_quote(prompt_en[:300], safe="")
+    urls = [
+        f"https://image.pollinations.ai/prompt/{enc}?width=768&height=768&nologo=true",
+        f"https://image.pollinations.ai/prompt/{enc}?width=512&height=512&nologo=true",
+    ]
+    headers = {"User-Agent": "Mozilla/5.0"}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=22.0)) as session:
+        for url in urls:
+            try:
+                async with session.get(url, proxy=GEMINI_PROXY or None, headers=headers) as resp:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if resp.status == 200 and ctype.startswith("image/"):
+                        data = await resp.read()
+                        if len(data) >= 1024:
+                            return data
+            except Exception as e:
+                _LOGGER.warning("Image fetch error (%s): %s", url[:60], e)
+    return None
+
+
+class RecognizeMusicPayload(BaseModel):
+    duration: int = 9
+    mode: str = "auto"  # "auto" | "instant" | "listen"
+    query: str = ""
+    is_test: bool = False
+
+
+class HaServicePayload(BaseModel):
+    domain: str
+    service: str
+    data: dict = Field(default_factory=dict)
+    is_test: bool = False
+
+
+_SAFE_HA_DOMAINS = {
+    "light",
+    "switch",
+    "climate",
+    "cover",
+    "fan",
+    "humidifier",
+    "media_player",
+    "number",
+    "select",
+    "scene",
+    "script",
+    "button",
+}
+
+
+_MUSIC_CAPTURE_EVENT: asyncio.Event | None = None
+_MUSIC_CAPTURE_WAV: bytes = b""
+_MUSIC_CAPTURE_TASK: asyncio.Task | None = None
+
+
+def _pcm16_to_wav(pcm: bytes, rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+async def _wait_and_recognize_music(instant: bool = False) -> None:
+    global _MUSIC_CAPTURE_WAV
+    evt = _MUSIC_CAPTURE_EVENT
+    try:
+        if not evt:
+            return
+        await asyncio.wait_for(evt.wait(), timeout=8.0 if instant else 17.0)
+        wav_bytes = _MUSIC_CAPTURE_WAV
+        if len(wav_bytes) < 16000:
+            msg = (
+                "В кольцевом буфере пока слишком мало аудио — подождите пару секунд и повторите."
+                if instant
+                else "Не удалось получить достаточно звука с микрофона колонки."
+            )
+        elif Shazam is None:
+            msg = "Модуль распознавания музыки Shazam не установлен на сервере."
+        else:
+            res = None
+            last_err = None
+            for px in (GEMINI_PROXY or None, None):
+                try:
+                    shazam = Shazam()
+                    res = await asyncio.wait_for(shazam.recognize(wav_bytes, proxy=px), timeout=12.0)
+                    if res and res.get("track"):
+                        break
+                except Exception as ex:
+                    last_err = ex
+                    _LOGGER.warning("Shazam recognize error (proxy=%s): %s", px, ex)
+            track = (res or {}).get("track") if isinstance(res, dict) else None
+            if track and track.get("title"):
+                title = str(track.get("title") or "").strip()
+                artist = str(track.get("subtitle") or "").strip()
+                label = f"{artist} — {title}" if artist else title
+                try:
+                    db.set_setting(
+                        "last_shazam_track",
+                        json.dumps({"title": title, "artist": artist, "label": label, "ts": time.time()}, ensure_ascii=False),
+                    )
+                except Exception:
+                    pass
+                prefix = "Только что играло: " if instant else "Сейчас играет "
+                msg = f"{prefix}{label}."
+                asyncio.create_task(scheduler.push_oled_toast(f"Трек:\n{label[:22]}", duration_ms=4500))
+            elif last_err and not res:
+                msg = "Не удалось связаться с сервисом распознавания музыки."
+            else:
+                msg = "К сожалению, не удалось определить этот трек. Попробуйте сделать музыку погромче."
+    except asyncio.TimeoutError:
+        msg = "Колонка не успела передать запись с микрофона. Проверьте подключение."
+    except asyncio.CancelledError:
+        return
+    except Exception as e:
+        _LOGGER.warning("Recognize music background task failed: %s", e)
+        msg = "Произошла ошибка при распознавании музыки."
+
+    try:
+        db.add_recent_turn("model", msg)
+    except Exception:
+        pass
+    await scheduler._announce_with_optional_volume(DEFAULT_SATELLITE, DEFAULT_MEDIA_PLAYER, message=msg)
+
+
+@app.post("/media/upload_pcm")
+async def media_upload_pcm(request: Request, rate: int = 16000) -> dict:
+    global _MUSIC_CAPTURE_WAV
+    pcm = await request.body()
+    _LOGGER.info("Received music capture PCM: %d bytes (rate=%d)", len(pcm), rate)
+    if len(pcm) < 8000:
+        return {"ok": False, "error": "pcm too short"}
+    _MUSIC_CAPTURE_WAV = _pcm16_to_wav(pcm, rate=rate)
+    if _MUSIC_CAPTURE_EVENT is not None:
+        _MUSIC_CAPTURE_EVENT.set()
+    return {"ok": True, "bytes": len(pcm)}
+
+
+@app.get("/media/last_recognized")
+@app.get("/api/media/last_recognized")
+async def media_last_recognized() -> dict:
+    raw = db.get_setting("last_shazam_track", "") or ""
+    if not raw:
+        return {"ok": False, "track": None}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not data.get("title"):
+            return {"ok": False, "track": None}
+        return {"ok": True, "track": data}
+    except Exception:
+        return {"ok": False, "track": None}
+
+
+@app.post("/media/recognize_music")
+@app.post("/api/media/recognize_music")
+async def media_recognize_music(req: RecognizeMusicPayload | None = None) -> dict:
+    global _MUSIC_CAPTURE_EVENT, _MUSIC_CAPTURE_WAV, _MUSIC_CAPTURE_TASK
+    is_test = bool(req.is_test) if req else False
+    q_low = (req.query or "").lower().replace("ё", "е") if req else ""
+    req_mode = (req.mode or "auto").strip().lower() if req else "auto"
+    use_instant = req_mode == "instant" or (
+        req_mode == "auto"
+        and bool(re.search(r"\b(только\s+что|минуту?\s+назад|секунду?\s+назад|мгновенн\w*|из\s+буфер\w*|буфер\w*|предыдущ\w*\s+(?:трек|песн\w*))\b", q_low))
+    )
+    if is_test:
+        mode_lbl = "instant-ring" if use_instant else "listen"
+        return {
+            "ok": True,
+            "mode": mode_lbl,
+            "speech": f"Тестовый режим распознавания музыки ({mode_lbl}) активен. В реальном режиме я использую микрофон колонки.",
+        }
+
+    if not use_instant:
+        try:
+            np = await get_now_playing(scheduler)
+            if np.get("state") in ("playing", "paused") and np.get("title"):
+                artist = str(np.get("artist") or "").strip()
+                title = str(np.get("title") or "").strip()
+                who = f"{artist} — «{title}»" if artist else f"«{title}»"
+                return {"ok": True, "track": title, "artist": artist, "speech": f"Сейчас играет {who}."}
+        except Exception:
+            pass
+
+    if _MUSIC_CAPTURE_TASK and not _MUSIC_CAPTURE_TASK.done():
+        _MUSIC_CAPTURE_TASK.cancel()
+    _MUSIC_CAPTURE_WAV = b""
+    _MUSIC_CAPTURE_EVENT = asyncio.Event()
+
+    btn_eid = (
+        "button.dzharvis_kolonka_test_mgnovennyi_shazam_bufer"
+        if use_instant
+        else "button.dzharvis_kolonka_test_slushat_muzyku_shazam"
+    )
+    ha_res = await scheduler._ha_post("/api/services/button/press", {"entity_id": btn_eid})
+    if ha_res is None:
+        return {"ok": False, "speech": "Не удалось включить прослушивание на колонке в Home Assistant."}
+
+    _MUSIC_CAPTURE_TASK = asyncio.create_task(_wait_and_recognize_music(instant=use_instant))
+    return {
+        "ok": True,
+        "listening": True,
+        "mode": "instant" if use_instant else "listen",
+        "speech": "Секунду, проверяю буфер..." if use_instant else "Секунду, слушаю музыку...",
+    }
+
+
+@app.get("/ha/states")
+async def ha_states_proxy(domain: str = "", prefix: str = "") -> dict:
+    """Safe read-only HA state snapshot for self-coded skills."""
+    states = await scheduler._ha_get("/api/states")
+    if not isinstance(states, list):
+        return {"ok": False, "error": "HA unavailable", "states": []}
+    dom = domain.strip().lower()
+    pref = prefix.strip().lower()
+    out: list[dict] = []
+    for s in states:
+        eid = str(s.get("entity_id") or "")
+        if dom and not eid.startswith(f"{dom}."):
+            continue
+        if pref and not eid.lower().startswith(pref):
+            continue
+        attrs = s.get("attributes") or {}
+        out.append(
+            {
+                "entity_id": eid,
+                "state": s.get("state"),
+                "friendly_name": attrs.get("friendly_name", eid),
+                "attributes": {
+                    k: attrs[k]
+                    for k in ("unit_of_measurement", "brightness", "temperature", "current_temperature", "media_title", "media_artist", "options", "min", "max")
+                    if k in attrs
+                },
+            }
+        )
+        if len(out) >= 150:
+            break
+    return {"ok": True, "count": len(out), "states": out}
+
+
+@app.post("/ha/service")
+async def ha_service_proxy(req: HaServicePayload) -> dict:
+    """Safe HA service proxy for self-coded skills (allowlisted smart-home domains only)."""
+    dom = req.domain.strip().lower()
+    svc = req.service.strip().lower()
+    if dom not in _SAFE_HA_DOMAINS or not re.fullmatch(r"[a-z0-9_]+", svc):
+        return {"ok": False, "error": f"domain or service not allowed: {dom}.{svc}"}
+    if req.is_test:
+        return {"ok": True, "dry_run": True, "domain": dom, "service": svc, "data": req.data}
+    res = await scheduler._ha_post(f"/api/services/{dom}/{svc}", req.data or {})
+    if res is None:
+        return {"ok": False, "error": f"HA service call failed: {dom}.{svc}"}
+    return {"ok": True, "domain": dom, "service": svc}
+
+
+@app.post("/media/imagine")
+@app.post("/api/media/imagine")
+async def media_imagine_api(req: ImaginePayload) -> dict:
+    raw_prompt = str(req.prompt or "").strip()
+    if len(raw_prompt) < 2:
+        return {"ok": False, "speech": "Опишите, что именно нужно нарисовать."}
+    if req.dry_run:
+        return {"ok": True, "dry_run": True, "speech": f"Тест рисования по запросу «{raw_prompt[:50]}» пройден."}
+
+    prompt_en = await _translate_image_prompt(raw_prompt)
+    img_bytes = await _generate_image_bytes(prompt_en)
+    if not img_bytes:
+        return {"ok": False, "prompt_en": prompt_en, "speech": "Не удалось сгенерировать картинку, сервис рисования сейчас недоступен."}
+
+    sent_tg = False
+    tg_reason = "skipped"
+    if req.send_telegram:
+        cap = (req.caption or raw_prompt).strip()
+        sent_tg, tg_reason = await scheduler.send_telegram_photo(img_bytes, caption=f"🎨 {cap}")
+
+    speech = (
+        f"Нарисовал «{raw_prompt[:60]}» и отправил картинку в Телеграм."
+        if sent_tg
+        else f"Картинка готова ({len(img_bytes)} байт), но отправить в Телеграм не получилось ({tg_reason})."
+    )
+    return {
+        "ok": True,
+        "sent_telegram": sent_tg,
+        "telegram_reason": tg_reason,
+        "prompt_en": prompt_en,
+        "bytes": len(img_bytes),
+        "speech": speech,
+    }
+
+
 @app.post("/ui/pronunciations")
 @app.post("/api/ui/pronunciations")
 async def ui_pron_add(req: PronunciationPayload) -> dict:
@@ -1410,6 +1857,7 @@ def health() -> dict:
 class MemoryIngestRequest(BaseModel):
     user_text: str
     assistant_text: str = ""
+    source: str = "voice"
 
 
 @app.post("/memories/add")
@@ -1425,8 +1873,27 @@ def add_memory_api(req: MemoryAddRequest) -> dict:
 
 @app.post("/memory/ingest")
 async def ingest_memory_api(req: MemoryIngestRequest) -> dict:
-    asyncio.create_task(extract_and_store_memory(req.user_text, req.assistant_text, db))
-    return {"queued": True}
+    allow_turn = True
+    allow_extract = True
+    if req.source == "voice":
+        existing_voices = db.list_voice_profiles(include_embedding=False)
+        if existing_voices:
+            _, sp_role, sp_score = await tracker.get_recent_speaker(max_age_sec=35.0)
+            if sp_role == "guest":
+                allow_extract = False
+                if sp_score is not None and sp_score < 0.45:
+                    allow_turn = False
+    asyncio.create_task(
+        extract_and_store_memory(
+            req.user_text,
+            req.assistant_text,
+            db,
+            allow_turn=allow_turn,
+            allow_extract=allow_extract,
+            on_saved_cb=lambda: scheduler.push_oled_toast("Запомнил!", 2800),
+        )
+    )
+    return {"queued": True, "allow_extract": allow_extract}
 
 
 @app.get("/memory/dump")
@@ -1731,8 +2198,8 @@ def dismiss_alarm() -> dict:
 @app.post("/process", response_model=ProcessResponse)
 async def process_query(req: ProcessRequest) -> ProcessResponse:
     t0 = time.monotonic()
-    sat = req.satellite_entity or scheduler.get_default_satellite()
-    mp = req.media_player_entity or scheduler.get_default_media_player()
+    sat = req.satellite_entity or DEFAULT_SATELLITE
+    mp = req.media_player_entity or DEFAULT_MEDIA_PLAYER
     t_clean = req.text.lower().strip(" .!?")
     is_whisper, rms = _detect_whisper(t_clean, req.whisper_mode_enabled)
     sp_name, sp_role, sp_score = await tracker.get_recent_speaker(max_age_sec=15.0)
@@ -1801,8 +2268,10 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
     # 1. Dismiss ringing alarm on stop words (trigger morning briefing if 05:00-11:59)
     if scheduler.is_alarm_ringing and STOP_FOLLOWUP_RE.match(t_clean):
         scheduler.dismiss_alarm()
-        hr = datetime.now().hour
-        is_morning = 5 <= hr < 12
+        now_dt = datetime.now()
+        is_morning = 5 <= now_dt.hour < 12
+        if is_morning:
+            db.set_setting("last_morning_briefing_date", now_dt.strftime("%Y-%m-%d"))
         return _resp(
             handled=True,
             speech="Будильник отключён, сэр.",
@@ -1824,12 +2293,11 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
                 return _resp(handled=True, speech="", silent_close=True, cont=False)
 
     # 2. Immediate silent close on stop/cancel phrases (both follow-up and fresh triggers)
-    _is_explicit_stop = bool(re.fullmatch(
-        r"(?:стоп(?:\s+стоп)?|стопэ|сто|отмена|отменить|хватит|отбой|молчи|замолчи|помолчи|тихо)",
-        t_clean,
-    ))
-    if _is_explicit_stop and not req.has_active_media:
-        return _resp(handled=True, speech="", silent_close=True, cont=False)
+    if _is_explicit_stop_phrase(t_clean):
+        if not req.has_active_media:
+            return _resp(handled=True, speech="", silent_close=True, cont=False)
+        # Active media is running: let HA stop it silently without follow-up listening
+        follow_up_active = False
 
     # 2b. Speaker ID commands & Guest security gate
     existing_voices = db.list_voice_profiles(include_embedding=False)
@@ -1863,8 +2331,21 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         if re.search(r"\b(сервер\w*|хост\w*|ssh|логин|пароль|(?:выключ|отключ|сним)\w*\s+охран\w*|удал\w*\s+(?:правил|рутин|навык|память))\b", t_clean):
             return _resp(handled=True, speech="Извините, эта команда доступна только владельцу.", route="guest_blocked", cont=False)
 
+    # 2c. TV / Series dialogue chatter guard (protects both fresh triggers and follow-up listening when TV is on)
+    if existing_voices and sp_role == "guest" and sp_score is not None:
+        is_direct_ctrl = bool(
+            _is_explicit_stop_phrase(t_clean)
+            or STOP_FOLLOWUP_RE.match(t_clean)
+            or re.search(r"\b(режим\w*\s+(?:кино|сериал\w*)|выключ\w*\s+свет|включ\w*\s+свет|тише|громче|стоп)\b", t_clean)
+        )
+        score_thr = 0.38 if req.is_follow_up else 0.44
+        if not is_direct_ctrl and (cinema_active or req.tv_on):
+            if sp_score < score_thr and "джарвис" not in t_clean:
+                _LOGGER.info("Cinema/TV background chatter ignored (score=%.3f, fu=%s): %s", sp_score, req.is_follow_up, req.text)
+                return _resp(handled=True, speech="", route="tv_chatter_ignored", silent_close=True, cont=False)
+
     if req.is_follow_up:
-        if STOP_FOLLOWUP_RE.match(t_clean) and not req.has_active_media:
+        if (_is_explicit_stop_phrase(t_clean) or STOP_FOLLOWUP_RE.match(t_clean)) and not req.has_active_media:
             return _resp(handled=True, speech="", silent_close=True, cont=False)
         if NOISE_FILLER_RE.match(t_clean) or (len(t_clean) <= 2):
             return _resp(handled=True, speech="", silent_close=True, cont=False)
@@ -1880,6 +2361,7 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
 
     cinema_res = _handle_cinema_mode(t_clean)
     if cinema_res is not None:
+        asyncio.create_task(scheduler._tick_adaptive_wake(time.time(), force=True))
         return _resp(handled=True, speech=cinema_res[0], cont=False, cinema_action=cinema_res[1])
 
     focus_res = _handle_focus_mode(t_clean, sat, mp)
@@ -1966,9 +2448,18 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         if np["state"] in ("playing", "paused") and np["title"]:
             who = f"{np['artist']} — «{np['title']}»" if np["artist"] else f"«{np['title']}»"
             return _resp(handled=True, speech=f"Сейчас играет {who}.", cont=follow_up_active)
-        return _resp(handled=True, speech="Сейчас музыка не играет.", cont=follow_up_active)
+        # If Music Assistant isn't playing, fall through to skills (music_recognition Shazam via room mic)!
     if re.search(r"\b(лайкни|поставь\s+лайк|нравится\s+этот\s+трек|запомни\s+(?:эту\s+песн\w*|этот\s+трек))\b", t_clean):
         dj = await control_media_player("like", scheduler, db)
+        if not dj.get("ok"):
+            last_raw = db.get_setting("last_shazam_track", "") or ""
+            try:
+                last_sh = json.loads(last_raw) if last_raw else None
+            except Exception:
+                last_sh = None
+            if isinstance(last_sh, dict) and last_sh.get("label"):
+                db.add_memory(f"Понравившийся трек (Shazam): {last_sh['label']}", tags="music", source="voice")
+                return _resp(handled=True, speech=f"Запомнил распознанный трек: {last_sh['label']}.", cont=follow_up_active)
         return _resp(handled=True, speech=dj["speech"], cont=follow_up_active)
     if re.search(r"\b(дизлайк|не\s+нравится\s+этот\s+трек|больше\s+не\s+(?:ставь|включай)\s+(?:это|эту|этот)|пропусти\s+(?:и\s+)?забудь)\b", t_clean):
         dj = await control_media_player("dislike", scheduler, db)
@@ -2006,6 +2497,27 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
     if sk_exec is not None:
         return _resp(handled=True, speech=sk_exec[0], cont=follow_up_active)
 
+    # 5b. Proactive first-morning briefing (06:00-11:30, once per day on short morning greeting)
+    now_dt = datetime.now()
+    now_mins = now_dt.hour * 60 + now_dt.minute
+    if (6 * 60) <= now_mins <= (11 * 60 + 30) and len(t_clean.split()) <= 4:
+        today_str = now_dt.strftime("%Y-%m-%d")
+        is_morning_greet = bool(
+            re.fullmatch(
+                r"(?:джарвис\s*,?\s*)?(?:доброе\s+утро|утро\s+доброе|с\s+добрым\s+утром|привет(?:\s+джарвис)?|здравствуй(?:\s+джарвис)?|как\s+дела(?:\s+у\s+тебя)?|я\s+проснул(?:ся|ась)|что\s+нового(?:\s+на\s+сегодня)?)",
+                t_clean.replace("ё", "е"),
+            )
+        )
+        if is_morning_greet and db.get_setting("last_morning_briefing_date", "") != today_str:
+            db.set_setting("last_morning_briefing_date", today_str)
+            who_greet = f", {sp_name}" if (sp_name and sp_role in ("owner", "family")) else ""
+            return _resp(
+                handled=True,
+                speech=f"Доброе утро{who_greet}.",
+                cont=False,
+                morning_briefing=True,
+            )
+
     # 6. Return context (User Profile + Speaker ID + Hybrid Semantic RAG + Cross-session recent turns)
     prof_rows = db.list_profile()
     prof_lines = [f"- {p['key_name']}: {p['value_text']}" for p in prof_rows] if prof_rows else []
@@ -2018,7 +2530,14 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
     all_mems = db.list_memories()
     q_emb: list[float] | None = None
     is_trivial_hw = bool(
-        re.match(r"^(?:включи|выключи|отключи|поставь|убавь|прибавь)\s+(?:свет|подсветк|ночник|таймер|громкость)", t_clean)
+        re.match(
+            r"^(?:джарвис[\s,]+)?(?:включи|выключи|отключи|поставь|открой|закрой|убавь|прибавь|погромче|потише)\b",
+            t_clean,
+        )
+        or re.search(
+            r"\b(?:погод\w*|прогноз\w*|который\s+час|сколько\s+времен\w*|статус\s+сервер\w*|температур\w*\s+(?:сервер|на\s+улиц|дома|в\s+зале|в\s+спальн)|таймер\w*)\b",
+            t_clean,
+        )
     )
     if all_mems and len(t_clean.split()) >= 2 and not is_trivial_hw:
         q_emb = await embed_text(t_clean, timeout_sec=0.65)
@@ -2052,6 +2571,45 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
     if st_timer:
         s_rem = max(0, int(st_timer["trigger_at"] - time.time()))
         br_bits.append(f"таймер сна выключит музыку через {format_duration_ru(s_rem)}")
+    act_skills = db.list_skills(only_enabled=True)
+    if act_skills:
+        br_bits.append(
+            "самописные навыки: " + ", ".join(f"{s['slug']} ({s['title']})" for s in act_skills[:8])
+        )
+    # Unified Telegram -> Speaker photo context (if sent within last 2 hours)
+    try:
+        raw_ph = db.get_setting("last_tg_photo_context", "")
+        if raw_ph:
+            ph = json.loads(raw_ph)
+            if isinstance(ph, dict) and (time.time() - float(ph.get("ts") or 0)) <= 7200:
+                cap_s = f" (подпись: {ph['caption']})" if ph.get("caption") else ""
+                br_bits.append(f"недавнее фото в Telegram{cap_s}: {ph.get('summary', '')}")
+    except Exception:
+        pass
+
+    # Piggyback proactivity on first owner dialogue after >= 3h silence
+    is_owner_turn = (not existing_voices) or (sp_role in ("owner", "family"))
+    if is_owner_turn and not req.is_follow_up:
+        now_ts_chk = time.time()
+        try:
+            prev_owner_ts = float(db.get_setting("last_owner_voice_ts", "0") or 0)
+        except ValueError:
+            prev_owner_ts = 0.0
+        if prev_owner_ts > 0 and (now_ts_chk - prev_owner_ts) >= 3 * 3600 and not night_active and not scheduler.is_dnd_active():
+            hrs_away = round((now_ts_chk - prev_owner_ts) / 3600)
+            def_notes = db.list_deferred_notifications(only_unread=True) if hasattr(db, "list_deferred_notifications") else []
+            extra_p = []
+            if unread_notes:
+                extra_p.append(f"непрочитанных заметок: {unread_notes}")
+            if def_notes:
+                extra_p.append(f"отложенных уведомлений: {len(def_notes)}")
+            tail = ("; " + ", ".join(extra_p)) if extra_p else ""
+            br_bits.append(
+                f"владелец обратился впервые за ~{hrs_away} ч{tail} — по желанию в конце ответа коротко и естественно добавь 1 полезную фразу о возвращении или заметках"
+            )
+        if (now_ts_chk - prev_owner_ts) >= 60.0:
+            db.set_setting("last_owner_voice_ts", str(int(now_ts_chk)))
+
     br_ctx = "; ".join(br_bits)
 
     recent = db.get_recent_turns(max_age_sec=7200.0, limit=8)

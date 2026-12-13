@@ -12,10 +12,11 @@ import wave
 import aiohttp
 
 from .db import JarvisDB
-from .scheduler import DEFAULT_MEDIA_PLAYER, DEFAULT_SATELLITE, HA_AGENT_ID, HA_TOKEN, HA_URL, TG_BOT_TOKEN, TG_CHAT_ID
+from .scheduler import DEFAULT_MEDIA_PLAYER, DEFAULT_SATELLITE, HA_TOKEN, HA_URL, TG_BOT_TOKEN, TG_CHAT_ID
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_PROXY = os.environ.get("GEMINI_PROXY", "").strip()
+GEMINI_PROXY = os.environ.get("GEMINI_PROXY", "http://127.0.0.1:10809").strip()
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "").strip()
 TTS_HOST = os.environ.get("WYOMING_TTS_HOST", "127.0.0.1").strip()
 TTS_PORT = int(os.environ.get("WYOMING_TTS_PORT", "10200"))
 
@@ -23,6 +24,7 @@ SECRET_KEYS = (
     "admin_pin",
     "ha_token",
     "llm_api_key",
+    "deepseek_api_key",
     "vless_uri",
     "tg_bot_token",
     "search_api_key",
@@ -30,28 +32,27 @@ SECRET_KEYS = (
 )
 
 SETTINGS_DEFAULTS: dict[str, object] = {
-    "user_name": "Пользователь",
+    "user_name": "Сергей",
     "honorific": "Сэр",
     "city": "Москва",
     "timezone": "Europe/Moscow",
-    "ha_url": HA_URL or "http://homeassistant.local:8123",
-    "ha_agent_id": HA_AGENT_ID,
+    "ha_url": HA_URL or "http://192.168.1.144",
     "ha_satellite": DEFAULT_SATELLITE,
     "ha_media_player": DEFAULT_MEDIA_PLAYER,
     "ha_weather": "weather.forecast_home_assistant",
-    "ha_person": "",
+    "ha_person": "person.sergey_eremin",
     "ha_todo": "todo.shopping_list",
-    "ha_tv": "",
-    "ha_climate": "",
-    "ha_vacuum": "",
+    "ha_tv": "switch.televizor",
+    "ha_climate": "climate.konditsioner_v_zale",
+    "ha_vacuum": "vacuum.valera_zemleroinaia_mashina",
     "llm_provider": "gemini",
-    "llm_model": "gemini-flash-lite-latest",
+    "llm_model": "gemini-3.5-flash-lite",
     "llm_base_url": "",
-    "llm_fallback": "ollama:jarvis-ultra:latest",
+    "llm_fallback": "deepseek:deepseek-chat -> ollama:jarvis-qwen3b:latest",
     "llm_persona": "classic",
     "llm_system_prompt": "",
     "proxy_mode": "external" if GEMINI_PROXY else "direct",
-    "proxy_url": GEMINI_PROXY,
+    "proxy_url": GEMINI_PROXY or "http://127.0.0.1:10809",
     "route_llm": True,
     "route_tg": False,
     "route_search": False,
@@ -62,13 +63,13 @@ SETTINGS_DEFAULTS: dict[str, object] = {
     "tts_speed": 100,
     "tts_dsp": "jarvis_studio",
     "tg_chat_id": TG_CHAT_ID or "",
-    "searxng_url": os.environ.get("SEARXNG_URL", "http://127.0.0.1:8080"),
+    "searxng_url": "http://127.0.0.1:8080",
     "calendar_ics_url": "",
     "wifi_ssid": "",
-    "jarvis_host": "",
-    "speaker_board": "ESP32-S3-Korvo-2",
+    "jarvis_host": "192.168.1.141",
+    "speaker_board": "ESP32-S3-N16R8",
     "wake_word": "Джарвис",
-    "wake_sensitivity": 85,
+    "wake_sensitivity": 86,
 }
 
 BOOL_KEYS = {"route_llm", "route_tg", "route_search"}
@@ -90,6 +91,8 @@ def _env_secret_fallback(key: str) -> str:
         return HA_TOKEN
     if key == "llm_api_key":
         return GEMINI_API_KEY
+    if key == "deepseek_api_key":
+        return DEEPSEEK_API_KEY
     if key == "tg_bot_token":
         return TG_BOT_TOKEN
     return ""
@@ -314,12 +317,16 @@ async def test_proxy_connection(db: JarvisDB, payload: dict) -> dict:
 async def test_llm_connection(db: JarvisDB, payload: dict) -> dict:
     """Send a short health-check prompt to the selected LLM provider."""
     provider = str(payload.get("llm_provider") or db.get_setting("llm_provider") or "gemini").lower()
-    model = str(payload.get("llm_model") or db.get_setting("llm_model") or "gemini-flash-lite-latest").strip()
-    api_key = get_effective_secret(db, "llm_api_key", payload.get("llm_api_key"))
+    model = str(payload.get("llm_model") or db.get_setting("llm_model") or "gemini-3.5-flash-lite").strip()
+    if provider == "deepseek":
+        api_key = get_effective_secret(db, "deepseek_api_key", str(payload.get("deepseek_api_key") or payload.get("llm_api_key") or ""))
+    else:
+        api_key = get_effective_secret(db, "llm_api_key", payload.get("llm_api_key"))
     use_proxy = payload.get("route_llm")
     if use_proxy is None:
         use_proxy = db.get_setting("route_llm", "1") == "1"
-    proxy_url = _resolve_proxy_for_test(db, payload) if use_proxy else None
+    # DeepSeek connects directly without requiring Xray proxy
+    proxy_url = None if provider == "deepseek" else (_resolve_proxy_for_test(db, payload) if use_proxy else None)
 
     prompt = "Ответь одной короткой фразой до 6 слов: Система готова к работе."
     t0 = time.monotonic()
@@ -358,7 +365,12 @@ async def test_llm_connection(db: JarvisDB, payload: dict) -> dict:
                     return {"ok": False, "error": "Не указан API Key"}
                 base = str(payload.get("llm_base_url") or db.get_setting("llm_base_url") or "").strip().rstrip("/")
                 if not base:
-                    base = "https://openrouter.ai/api/v1" if provider == "openrouter" else "https://api.openai.com/v1"
+                    if provider == "deepseek":
+                        base = "https://api.deepseek.com/v1"
+                    elif provider == "openrouter":
+                        base = "https://openrouter.ai/api/v1"
+                    else:
+                        base = "https://api.openai.com/v1"
                 headers = {"Content-Type": "application/json"}
                 if api_key:
                     headers["Authorization"] = f"Bearer {api_key}"
@@ -478,18 +490,18 @@ def find_firmware_binary() -> str | None:
     return None
 
 
-GLANCES_URL = os.environ.get("GLANCES_URL", "").strip().rstrip("/")
-HOST_PLATFORM = os.environ.get("HOST_PLATFORM", "Home Server")
-HOST_BOARD = os.environ.get("HOST_BOARD", "Generic x86_64 Motherboard")
-HOST_CPU = os.environ.get("HOST_CPU", "x86_64 CPU")
-HOST_RAM_SPEC = os.environ.get("HOST_RAM_SPEC", "System RAM")
-HOST_DISK_SPEC = os.environ.get("HOST_DISK_SPEC", "NVMe / SSD")
-HOST_GPU = os.environ.get("HOST_GPU", "Integrated GPU")
+GLANCES_URL = os.environ.get("GLANCES_URL", "http://192.168.1.133:61208").rstrip("/")
+HOST_PLATFORM = os.environ.get("HOST_PLATFORM", "Rikor Group G3 U01T")
+HOST_BOARD = os.environ.get("HOST_BOARD", "Rikor Intel Motherboard")
+HOST_CPU = os.environ.get("HOST_CPU", "12th Gen Intel Core i5-12400 (6 ядер / 12 потоков)")
+HOST_RAM_SPEC = os.environ.get("HOST_RAM_SPEC", "16 ГБ DDR4-3200 (2×8 ГБ)")
+HOST_DISK_SPEC = os.environ.get("HOST_DISK_SPEC", "NVMe NE-512 (477 ГБ)")
+HOST_GPU = os.environ.get("HOST_GPU", "Intel UHD Graphics 730")
 _HOST_CACHE: tuple[float, dict] = (0.0, {})
 
 
 async def fetch_proxmox_host_info() -> dict:
-    """Return host hardware specs plus optional live telemetry from Glances v4 API."""
+    """Return Proxmox host hardware specs plus live telemetry from Glances v4 API."""
     global _HOST_CACHE
     now_ts = time.time()
     if _HOST_CACHE[1] and (now_ts - _HOST_CACHE[0]) < 15.0:
@@ -504,9 +516,6 @@ async def fetch_proxmox_host_info() -> dict:
         "gpu": HOST_GPU,
         "online": False,
     }
-    if not GLANCES_URL:
-        _HOST_CACHE = (now_ts, info)
-        return info
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0)) as session:
             async def _get(ep: str):

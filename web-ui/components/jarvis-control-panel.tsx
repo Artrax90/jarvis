@@ -42,6 +42,7 @@ import {
   SkipForward,
   Speaker,
   Sparkles,
+  Square,
   Sun,
   ThumbsDown,
   Trash2,
@@ -297,7 +298,7 @@ function formatGreeting(lang: Language, name: string): { eyebrow: string; title:
   const eyebrow = now
     .toLocaleDateString(locale, { weekday: 'long', day: 'numeric', month: 'long' })
     .toUpperCase()
-  const cleanName = name.trim() || 'Сэр'
+  const cleanName = name.trim() || 'Сергей'
   if (lang === 'EN') {
     const part = hr >= 5 && hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : hr < 23 ? 'Good evening' : 'Good night'
     return { eyebrow, title: `${part}, ${cleanName}.` }
@@ -330,17 +331,17 @@ export default function JarvisControlPanel() {
   // Live backend state
   const [state, setState] = useState<JarvisUiState>(mockUiState)
   const [settings, setSettings] = useState<JarvisSettings>({
-    user_name: 'Пользователь',
+    user_name: 'Сергей',
     honorific: 'Сэр',
     city: 'Москва',
     timezone: 'Europe/Moscow',
-    ha_url: 'http://homeassistant.local:8123',
+    ha_url: 'http://192.168.1.144',
     llm_provider: 'gemini',
-    llm_model: 'gemini-flash-lite-latest',
-    llm_fallback: 'ollama:jarvis-ultra:latest',
+    llm_model: 'gemini-3.5-flash-lite',
+    llm_fallback: 'deepseek:deepseek-chat -> ollama:jarvis-qwen3b:latest',
     llm_persona: 'classic',
-    proxy_mode: 'direct',
-    proxy_url: '',
+    proxy_mode: 'external',
+    proxy_url: 'http://127.0.0.1:10809',
     route_llm: true,
     route_tg: false,
     route_search: false,
@@ -350,10 +351,10 @@ export default function JarvisControlPanel() {
     tts_voice: 'baranov',
     tts_speed: 100,
     tts_dsp: 'jarvis_studio',
-    speaker_board: 'ESP32-S3-Korvo-2',
+    speaker_board: 'ESP32-S3-N16R8',
     wake_word: 'Джарвис',
-    wake_sensitivity: 85,
-    jarvis_host: '',
+    wake_sensitivity: 86,
+    jarvis_host: '192.168.1.141',
   })
   const [haEntities, setHaEntities] = useState<HaSyncResult['entities'] | null>(null)
   const [flashInfo, setFlashInfo] = useState<FlashInfo>({
@@ -361,7 +362,7 @@ export default function JarvisControlPanel() {
     firmware_filename: null,
     firmware_size: 0,
     server_ports: [],
-    saved_board: 'ESP32-S3-Korvo-2',
+    saved_board: 'ESP32-S3-N16R8',
   })
 
   // Dashboard interactive forms
@@ -411,9 +412,12 @@ export default function JarvisControlPanel() {
   const [srvSecret, setSrvSecret] = useState('')
   const [checkingSrvId, setCheckingSrvId] = useState<number | null>(null)
   const [srvReport, setSrvReport] = useState('')
+  const [volDraft, setVolDraft] = useState<number | null>(null)
+  const volHoldUntilRef = useRef<number>(0)
+  const volDebounceRef = useRef<number | null>(null)
 
   // Hardware Flasher state (Web Serial + esptool-js)
-  const [board, setBoard] = useState('ESP32-S3-Korvo-2')
+  const [board, setBoard] = useState('ESP32-S3-N16R8')
   const [serialPort, setSerialPort] = useState<any>(null)
   const [serialPortLabel, setSerialPortLabel] = useState('')
   const [flashProgress, setFlashProgress] = useState(0)
@@ -433,9 +437,18 @@ export default function JarvisControlPanel() {
     setSerialLog((prev) => [...prev, `[${now}] ${msg}`].slice(-30))
   }, [])
 
+  const applyServerState = useCallback((st: JarvisUiState) => {
+    setState((prev) => {
+      if (Date.now() < volHoldUntilRef.current && prev.media?.volume_pct != null && st.media) {
+        return { ...st, media: { ...st.media, volume_pct: prev.media.volume_pct } }
+      }
+      return st
+    })
+  }, [])
+
   const loadAll = useCallback(async (quiet = true) => {
     const st = await getUiState()
-    setState(st)
+    applyServerState(st)
     setCalUrl(st.modes?.calendar_ics_url || '')
 
     const auth = await getAuthStatus()
@@ -471,10 +484,10 @@ export default function JarvisControlPanel() {
   useEffect(() => {
     void loadAll(true)
     const id = window.setInterval(() => {
-      void getUiState().then(setState).catch(() => {})
-    }, 15000)
+      void getUiState().then(applyServerState).catch(() => {})
+    }, 5000)
     return () => window.clearInterval(id)
-  }, [loadAll])
+  }, [loadAll, applyServerState])
 
   const loadAnalytics = useCallback(async () => {
     try {
@@ -524,7 +537,7 @@ export default function JarvisControlPanel() {
   const allAlarms = state.all_alarms ?? state.alarms ?? []
   const pronEntries = Object.entries(state.pronunciations || {})
   const turns = showAllTurns ? [...state.recent_turns].reverse() : [...state.recent_turns].slice(-4).reverse()
-  const userName = String(settings.user_name || state.profile.find((p) => p.key_name === 'preferred_name')?.value_text || 'Сэр')
+  const userName = String(settings.user_name || state.profile.find((p) => p.key_name === 'preferred_name')?.value_text || 'Artrax')
   const { eyebrow, title } = formatGreeting(lang, userName)
   const subtitle = night ? t.subtitleNight : dnd ? t.subtitleDnd : t.subtitleCalm
 
@@ -602,14 +615,48 @@ export default function JarvisControlPanel() {
     }
   }
 
+  const commitVolume = useCallback((pct: number) => {
+    if (volDebounceRef.current !== null) {
+      window.clearTimeout(volDebounceRef.current)
+      volDebounceRef.current = null
+    }
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)))
+    const holdUntil = Date.now() + 4000
+    volHoldUntilRef.current = holdUntil
+    setVolDraft(clamped)
+    void controlMedia('volume', clamped)
+      .then((res) => {
+        if (res.media) {
+          setState((prev) => ({
+            ...prev,
+            media: { ...res.media!, volume_pct: clamped },
+          }))
+        }
+      })
+      .catch(() => {
+        notify(lang === 'RU' ? 'Ошибка изменения громкости' : 'Volume control failed')
+      })
+      .finally(() => {
+        window.setTimeout(() => {
+          if (volHoldUntilRef.current === holdUntil) {
+            setVolDraft(null)
+          }
+        }, 4050)
+      })
+  }, [lang, notify])
+
   const handleMediaAction = async (action: string, volume_pct?: number) => {
+    if (action === 'volume' && volume_pct !== undefined) {
+      commitVolume(volume_pct)
+      return
+    }
     try {
       const res = await controlMedia(action, volume_pct)
       if (res.media) {
         setState((prev) => ({ ...prev, media: res.media }))
       }
-      if (res.speech && action !== 'volume') notify(res.speech)
-      if (action === 'like' || action === 'dislike' || action === 'play_favorites') {
+      if (res.speech) notify(res.speech)
+      if (action === 'like' || action === 'dislike' || action === 'play_favorites' || action === 'play_liked' || action === 'stop' || action === 'next') {
         await loadAll(true)
       }
     } catch {
@@ -1386,12 +1433,12 @@ export default function JarvisControlPanel() {
                   {showAddPron && (
                     <div className="memory-form" style={{ marginBottom: 10 }}>
                       <input
-                        placeholder={lang === 'RU' ? 'Слово (например Jarvis)' : 'Word'}
+                        placeholder={lang === 'RU' ? 'Слово (Artrax)' : 'Word'}
                         value={pronWord}
                         onChange={(e) => setPronWord(e.target.value)}
                       />
                       <input
-                        placeholder={lang === 'RU' ? 'Ударение (дж+арвис)' : 'Reading'}
+                        placeholder={lang === 'RU' ? 'Ударение (а+ртракс)' : 'Reading'}
                         value={pronVal}
                         onChange={(e) => setPronVal(e.target.value)}
                         onKeyDown={(e) => e.key === 'Enter' && void handleAddPron()}
@@ -1685,6 +1732,9 @@ export default function JarvisControlPanel() {
                         <button className="mode-chip" title="Play / Pause" onClick={() => void handleMediaAction('play_pause')}>
                           {media?.state === 'playing' ? <Pause size={14} /> : <Play size={14} />}
                         </button>
+                        <button className="mode-chip" title="Stop" onClick={() => void handleMediaAction('stop')}>
+                          <Square size={14} />
+                        </button>
                         <button className="mode-chip" title="Next" onClick={() => void handleMediaAction('next')}>
                           <SkipForward size={14} />
                         </button>
@@ -1701,27 +1751,31 @@ export default function JarvisControlPanel() {
                       <Volume2 size={15} style={{ color: '#86868b', flexShrink: 0 }} />
                       <input
                         type="range"
-                        min={5}
+                        min={0}
                         max={100}
-                        value={media?.volume_pct ?? 50}
+                        value={volDraft ?? media?.volume_pct ?? 50}
                         onChange={(e) => {
                           const v = Number(e.target.value)
+                          volHoldUntilRef.current = Date.now() + 4000
+                          setVolDraft(v)
                           setState((prev) => ({
                             ...prev,
                             media: {
-                              entity_id: prev.media?.entity_id || 'media_player.kolonka_jarvis',
+                              entity_id: prev.media?.entity_id || 'media_player.dzharvis_kolonka_test_kolonka',
                               state: prev.media?.state || 'idle',
                               title: prev.media?.title || '',
                               artist: prev.media?.artist || '',
                               volume_pct: v,
                             },
                           }))
+                          if (volDebounceRef.current !== null) window.clearTimeout(volDebounceRef.current)
+                          volDebounceRef.current = window.setTimeout(() => commitVolume(v), 250)
                         }}
-                        onMouseUp={(e) => void handleMediaAction('volume', Number((e.target as HTMLInputElement).value))}
-                        onTouchEnd={(e) => void handleMediaAction('volume', Number((e.target as HTMLInputElement).value))}
+                        onPointerUp={(e) => commitVolume(Number((e.target as HTMLInputElement).value))}
+                        onKeyUp={(e) => commitVolume(Number((e.target as HTMLInputElement).value))}
                         style={{ flex: 1, accentColor: '#0071e3' }}
                       />
-                      <span style={{ fontSize: 13, color: '#6e6e73', width: 38, textAlign: 'right' }}>{media?.volume_pct ?? 50}%</span>
+                      <span style={{ fontSize: 13, color: '#6e6e73', width: 38, textAlign: 'right' }}>{volDraft ?? media?.volume_pct ?? 50}%</span>
                       <button className="mode-chip" onClick={() => void handleMediaAction('play_favorites')}>
                         <Heart size={12} />
                         {lang === 'RU' ? `Любимые (${state.liked_tracks?.length ?? 0})` : `Liked (${state.liked_tracks?.length ?? 0})`}
@@ -2406,14 +2460,21 @@ export default function JarvisControlPanel() {
                   {step === 2 && (
                     <>
                       <Panel title={lang === 'RU' ? 'Искусственный интеллект (LLM)' : 'AI & language model'} icon={Brain}>
+                        <div className="locked-note" style={{ marginBottom: 14 }}>
+                          <Sparkles size={13} />{' '}
+                          {lang === 'RU'
+                            ? 'Активный каскад: 1. Gemini (через прокси) → 2. DeepSeek (напрямую) → 3. Локально (Ollama jarvis-qwen3b)'
+                            : 'Active cascade: 1. Gemini (proxy) → 2. DeepSeek (direct) → 3. Local (Ollama jarvis-qwen3b)'}
+                        </div>
                         <div className="provider-grid">
                           {(
                             [
-                              ['gemini', 'Google Gemini', '✳', 'gemini-flash-lite-latest'],
+                              ['gemini', 'Google Gemini', '✳', 'gemini-3.5-flash-lite'],
+                              ['deepseek', 'DeepSeek', '✦', 'deepseek-chat'],
                               ['anthropic', 'Anthropic Claude', '◈', 'claude-3-5-haiku-latest'],
                               ['openai', 'OpenAI / GPT', '◎', 'gpt-4o-mini'],
                               ['openrouter', 'OpenRouter', '⌘', 'google/gemini-2.0-flash-001'],
-                              ['ollama', 'Local Ollama', '◌', 'qwen2.5:7b'],
+                              ['ollama', 'Local Ollama', '◌', 'jarvis-qwen3b:latest'],
                               ['custom', 'Custom OpenAI URL', '↗', 'gpt-4o-mini'],
                             ] as const
                           ).map(([pid, pname, sym, defModel]) => (
@@ -2434,10 +2495,17 @@ export default function JarvisControlPanel() {
                         </div>
                         <div className="settings-fields">
                           <Field
-                            label="API Key"
+                            label={lang === 'RU' ? 'API Key (Gemini / Основной)' : 'Primary API Key'}
                             placeholder={settings.has_llm_api_key ? String(settings.llm_api_key_masked || '••••') : 'Введите API-ключ'}
                             value={String(settings.llm_api_key || '')}
                             onChange={(v) => updateSetting('llm_api_key', v)}
+                            secret
+                          />
+                          <Field
+                            label={lang === 'RU' ? 'DeepSeek API Key (Резерв №2)' : 'DeepSeek API Key (Tier 2)'}
+                            placeholder={settings.has_deepseek_api_key ? String(settings.deepseek_api_key_masked || '••••') : 'sk-...'}
+                            value={String(settings.deepseek_api_key || '')}
+                            onChange={(v) => updateSetting('deepseek_api_key', v)}
                             secret
                           />
                           <Field
@@ -2446,7 +2514,7 @@ export default function JarvisControlPanel() {
                             onChange={(v) => updateSetting('llm_model', v)}
                           />
                           <Field
-                            label={lang === 'RU' ? 'Резервная модель (Fallback)' : 'Fallback model'}
+                            label={lang === 'RU' ? 'Цепочка резерва (Fallback)' : 'Fallback chain'}
                             value={String(settings.llm_fallback || '')}
                             onChange={(v) => updateSetting('llm_fallback', v)}
                           />
@@ -2467,10 +2535,37 @@ export default function JarvisControlPanel() {
                             />
                           )}
                         </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 13 }}>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, marginTop: 13 }}>
                           <button className="outline-button" onClick={() => void handleTestLlm()} disabled={testingLlm}>
                             {testingLlm ? <LoaderCircle size={13} className="spin" /> : <Sparkles size={13} />}
-                            {lang === 'RU' ? 'Проверить промпт' : 'Test prompt'}
+                            {lang === 'RU' ? 'Проверить основной' : 'Test primary'}
+                          </button>
+                          <button
+                            className="outline-button"
+                            disabled={testingLlm}
+                            onClick={() => {
+                              setTestingLlm(true)
+                              void testLlmConnection({
+                                ...settings,
+                                llm_provider: 'deepseek',
+                                llm_model: 'deepseek-chat',
+                                route_llm: false,
+                              } as Record<string, unknown>)
+                                .then((res) => {
+                                  const msg = res.ok ? `DeepSeek: ${res.latency_ms} мс · «${res.reply}»` : `DeepSeek: ${res.error || 'ошибка'}`
+                                  setLlmStatusMsg(msg)
+                                  notify(msg)
+                                })
+                                .catch((e) => {
+                                  const msg = e instanceof Error ? e.message : 'Ошибка DeepSeek'
+                                  setLlmStatusMsg(msg)
+                                  notify(msg)
+                                })
+                                .finally(() => setTestingLlm(false))
+                            }}
+                          >
+                            {testingLlm ? <LoaderCircle size={13} className="spin" /> : <Zap size={13} />}
+                            {lang === 'RU' ? 'Проверить DeepSeek' : 'Test DeepSeek'}
                           </button>
                           {llmStatusMsg && <span style={{ fontSize: 13.5, color: '#6e6e73' }}>{llmStatusMsg}</span>}
                         </div>
@@ -2628,7 +2723,7 @@ export default function JarvisControlPanel() {
                         <div className="settings-fields">
                           <Field
                             label="Telegram Bot Token"
-                            placeholder={settings.has_tg_bot_token ? String(settings.tg_bot_token_masked || '••••') : '1234567890:AA...'}
+                            placeholder={settings.has_tg_bot_token ? String(settings.tg_bot_token_masked || '••••') : '9024849252:AA...'}
                             value={String(settings.tg_bot_token || '')}
                             onChange={(v) => updateSetting('tg_bot_token', v)}
                             secret
@@ -2709,7 +2804,7 @@ export default function JarvisControlPanel() {
                             value={srvName}
                             onChange={setSrvName}
                           />
-                          <Field label="IP / Host" placeholder="10.0.0.10" value={srvHost} onChange={setSrvHost} />
+                          <Field label="IP / Host" placeholder="192.168.1.50" value={srvHost} onChange={setSrvHost} />
                           <Field label={lang === 'RU' ? 'SSH порт' : 'SSH port'} value={srvPort} onChange={setSrvPort} />
                           <Field label={lang === 'RU' ? 'Логин' : 'Username'} value={srvUser} onChange={setSrvUser} />
                           <Field
@@ -2835,7 +2930,7 @@ export default function JarvisControlPanel() {
                 <div className="flasher-main">
                   <Panel title={t.board} icon={Cpu}>
                     <div className="board-grid">
-                      {(['ESP32-S3-Korvo-2', 'Home Assistant Voice', 'ESP32-S3-Box-3', 'Generic ESP32-S3'] as const).map((item, i) => (
+                      {(['ESP32-S3-N16R8', 'ESP32-S3-Korvo-2', 'Home Assistant Voice', 'ESP32-S3-Box-3'] as const).map((item, i) => (
                         <button key={item} className={`board-card ${board === item ? 'board-selected' : ''}`} onClick={() => setBoard(item)}>
                           <div className="board-illustration">
                             <div className={`board-graphic graphic-${i}`}>
@@ -2845,7 +2940,7 @@ export default function JarvisControlPanel() {
                             </div>
                           </div>
                           <strong>{item}</strong>
-                          <small>{['Audio dev kit', 'Voice Preview Edition', 'Touchscreen speaker', 'I²S mic + amp'][i]}</small>
+                          <small>{['I²S mic + amp + OLED', 'Audio dev kit', 'Voice Preview Edition', 'Touchscreen speaker'][i]}</small>
                           {board === item && (
                             <span className="board-check">
                               <Check size={12} />

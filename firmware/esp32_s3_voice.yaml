@@ -1,6 +1,8 @@
 esphome:
-  name: esp32-s3-jarvis
-  friendly_name: "Джарвис Колонка"
+  name: esp32-s3-jarvis-test
+  friendly_name: "Джарвис Колонка (Тест)"
+  includes:
+    - music_capture.h
   platformio_options:
     lib_ldf_mode: deep+
   on_boot:
@@ -48,24 +50,61 @@ logger:
 api:
   encryption:
     key: !secret api_encryption_key
+  services:
+    - service: play_device_on_sound
+      then:
+        - media_player.speaker.play_on_device_media_file:
+            id: va_media_player
+            media_file: device_on_sound
+            announcement: true
+    - service: play_device_off_sound
+      then:
+        - media_player.speaker.play_on_device_media_file:
+            id: va_media_player
+            media_file: device_off_sound
+            announcement: true
+    - service: show_oled_toast
+      variables:
+        msg: string
+        duration_ms: int
+      then:
+        - lambda: |-
+            id(oled_toast_text) = msg;
+            int d = duration_ms > 0 ? duration_ms : 3500;
+            if (d < 1000) d = 1000;
+            if (d > 8000) d = 8000;
+            id(oled_toast_until_ms) = millis() + (uint32_t)d;
+        - component.update: oled_display
+    - service: set_oled_track
+      variables:
+        active: bool
+        artist: string
+        title: string
+      then:
+        - lambda: |-
+            id(yt_oled_active) = active;
+            id(yt_oled_artist) = artist;
+            id(yt_oled_title) = title;
+        - component.update: oled_display
   on_client_connected:
     then:
       - delay: 100ms
-      - micro_wake_word.disable_model: wake_stop
       - if:
           condition:
-            lambda: "return !id(fallback_hey_jarvis).state;"
+            lambda: "return !id(va).is_running() && id(va_media_player).state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING;"
           then:
-            - micro_wake_word.disable_model: wake_hey_jarvis
-            - micro_wake_word.enable_model: wake_ru_jarvis
-      - lambda: |-
-          if (!isnan(id(wake_cutoff).state)) {
-            id(wake_ru_jarvis)->set_probability_cutoff((uint8_t)roundf(id(wake_cutoff).state * 2.55f));
-          }
-      - micro_wake_word.start
-  on_client_disconnected:
-    then:
-      - voice_assistant.stop
+            - micro_wake_word.disable_model: wake_stop
+            - if:
+                condition:
+                  lambda: "return !id(fallback_hey_jarvis).state;"
+                then:
+                  - micro_wake_word.disable_model: wake_hey_jarvis
+                  - micro_wake_word.enable_model: wake_ru_jarvis
+            - lambda: |-
+                if (!isnan(id(wake_cutoff).state)) {
+                  id(wake_ru_jarvis)->set_probability_cutoff((uint8_t)roundf(id(wake_cutoff).state * 2.55f));
+                }
+            - micro_wake_word.start
 
 ota:
   - platform: esphome
@@ -75,7 +114,7 @@ wifi:
   password: !secret wifi_password
   fast_connect: true
   ap:
-    ssid: "ESP32-S3-Jarvis-Setup"
+    ssid: "ESP32-S3-Voice"
     password: !secret ap_password
 
 captive_portal:
@@ -83,6 +122,18 @@ captive_portal:
 button:
   - platform: restart
     name: Restart ESP32
+  - platform: template
+    id: btn_music_capture
+    name: "Слушать музыку (Shazam)"
+    icon: mdi:music-note-plus
+    on_press:
+      - script.execute: music_capture_flow
+  - platform: template
+    id: btn_music_ring
+    name: "Мгновенный Shazam (буфер)"
+    icon: mdi:music-note-eighth
+    on_press:
+      - script.execute: music_ring_flow
 
 binary_sensor:
   - platform: gpio
@@ -93,28 +144,76 @@ binary_sensor:
         pullup: true
       inverted: true
     name: "Кнопка BOOT"
-    on_press:
-      - if:
-          condition:
-            lambda: "return id(timer_ringing);"
-          then:
-            - script.execute: stop_timer_ringing
-            - delay: 100ms
-            - micro_wake_word.start
-          else:
-            - if:
-                condition:
-                  voice_assistant.is_running:
-                then:
-                  - voice_assistant.stop:
-                else:
-                  - micro_wake_word.stop:
-                  - media_player.speaker.play_on_device_media_file:
-                      id: va_media_player
-                      media_file: wake_sound
-                      announcement: true
-                  - delay: 420ms
-                  - voice_assistant.start:
+    on_multi_click:
+      - timing:
+          - ON for at least 1s
+        then:
+          - switch.toggle: mute
+          - light.turn_on:
+              id: status_led
+              red: 100%
+              green: 50%
+              blue: 0%
+              brightness: 50%
+          - delay: 250ms
+          - light.turn_off: status_led
+      - timing:
+          - ON for 40ms to 360ms
+          - OFF for 40ms to 360ms
+          - ON for 40ms to 360ms
+          - OFF for at least 40ms
+        then:
+          - if:
+              condition:
+                lambda: 'return id(yt_oled_active) || id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING || id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_PAUSED;'
+              then:
+                - homeassistant.service:
+                    service: media_player.media_play_pause
+                    data:
+                      entity_id: media_player.dzharvis_kolonka_test_kolonka
+              else:
+                - if:
+                    condition:
+                      lambda: 'return id(ha_music_state).state == "playing" || id(ha_music_state).state == "paused";'
+                    then:
+                      - homeassistant.service:
+                          service: media_player.media_play_pause
+                          data:
+                            entity_id: media_player.dzharvis_kolonka_test_kolonka_2
+                    else:
+                      - script.execute: music_capture_flow
+      - timing:
+          - ON for 40ms to 450ms
+          - OFF for at least 370ms
+        then:
+          - if:
+              condition:
+                lambda: "return id(timer_ringing);"
+              then:
+                - script.execute: stop_timer_ringing
+                - delay: 100ms
+                - micro_wake_word.start
+              else:
+                - if:
+                    condition:
+                      voice_assistant.is_running:
+                    then:
+                      - voice_assistant.stop:
+                    else:
+                      - micro_wake_word.stop:
+                      - media_player.speaker.play_on_device_media_file:
+                          id: va_media_player
+                          media_file: wake_sound
+                          announcement: true
+                      - delay: 420ms
+                      - voice_assistant.start:
+
+  - platform: homeassistant
+    id: ha_night_mode
+    entity_id: switch.dzharvis_rezhim_noch
+    internal: true
+    on_state:
+      - component.update: oled_display
 
 globals:
   - id: timer_ringing
@@ -129,20 +228,158 @@ globals:
     type: int
     restore_value: false
     initial_value: "0"
+  - id: va_ui_state
+    type: int
+    restore_value: false
+    initial_value: "0" # 0=idle, 1=listening, 2=thinking, 3=speaking, 4=error
+  - id: active_timer_secs
+    type: int
+    restore_value: false
+    initial_value: "-1"
+  - id: active_timer_name
+    type: std::string
+    restore_value: false
+    initial_value: '""'
+  - id: tts_peak_env
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: ambient_smooth_db
+    type: float
+    restore_value: false
+    initial_value: "-55.0"
+  - id: vol_popup_until_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: adaptive_vol_active
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: adaptive_vol_guard_until_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: boot_settled
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: oled_toast_text
+    type: std::string
+    restore_value: false
+    initial_value: '""'
+  - id: oled_toast_until_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: yt_oled_active
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: yt_oled_artist
+    type: std::string
+    restore_value: false
+    initial_value: '""'
+  - id: yt_oled_title
+    type: std::string
+    restore_value: false
+    initial_value: '""'
+  - id: thinking_played
+    type: bool
+    restore_value: false
+    initial_value: "false"
 
 script:
   - id: thinking_sound_delay
     mode: restart
     then:
-      - delay: 1300ms
+      - delay: 1350ms
       - if:
           condition:
-            lambda: "return !id(tts_started) && id(va).is_running() && !id(quiet_wake).state;"
+            lambda: "return !id(tts_started) && id(va).is_running() && !id(quiet_wake).state && !id(ha_night_mode).state && id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_IDLE;"
           then:
-            - media_player.speaker.play_on_device_media_file:
-                id: va_media_player
-                media_file: thinking_sound
-                announcement: true
+            - globals.set:
+                id: thinking_played
+                value: "true"
+            - lambda: |-
+                uint32_t idx = esp_random() % 4;
+                if (idx == 0) id(va_media_player).play_file(id(thinking_1_sound), false, false);
+                else if (idx == 1) id(va_media_player).play_file(id(thinking_2_sound), false, false);
+                else if (idx == 2) id(va_media_player).play_file(id(thinking_3_sound), false, false);
+                else id(va_media_player).play_file(id(thinking_4_sound), false, false);
+
+  - id: music_capture_flow
+    mode: single
+    then:
+      - wait_until:
+          condition:
+            lambda: "return !id(va).is_running() && id(va_media_player).state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING;"
+          timeout: 8s
+      - delay: 350ms
+      - micro_wake_word.start
+      - globals.set:
+          id: va_ui_state
+          value: "5"
+      - component.update: oled_display
+      - light.turn_on:
+          id: status_led
+          red: 60%
+          green: 0%
+          blue: 100%
+          brightness: 55%
+      - lambda: |-
+          jarvis_music::start_capture();
+      - wait_until:
+          condition:
+            lambda: "return !jarvis_music::cap_active;"
+          timeout: 11s
+      - globals.set:
+          id: va_ui_state
+          value: "2"
+      - component.update: oled_display
+      - lambda: |-
+          jarvis_music::start_upload();
+      - wait_until:
+          condition:
+            lambda: "return !jarvis_music::cap_uploading;"
+          timeout: 16s
+      - if:
+          condition:
+            lambda: "return id(va_ui_state) == 2 || id(va_ui_state) == 5;"
+          then:
+            - globals.set:
+                id: va_ui_state
+                value: "0"
+            - component.update: oled_display
+      - if:
+          condition:
+            lambda: "return !id(va).is_running() && !id(timer_ringing);"
+          then:
+            - light.turn_off: status_led
+
+  - id: music_ring_flow
+    mode: single
+    then:
+      - globals.set:
+          id: va_ui_state
+          value: "2"
+      - component.update: oled_display
+      - lambda: |-
+          if (jarvis_music::prepare_ring_snapshot(28800) > 16000) {
+            jarvis_music::start_upload(true);
+          }
+      - wait_until:
+          condition:
+            lambda: "return !jarvis_music::cap_uploading;"
+          timeout: 16s
+      - if:
+          condition:
+            lambda: "return id(va_ui_state) == 2;"
+          then:
+            - globals.set:
+                id: va_ui_state
+                value: "0"
+            - component.update: oled_display
 
   - id: stop_timer_ringing
     mode: single
@@ -195,6 +432,320 @@ script:
           value: "false"
 
 # =========================
+# OLED 0.91" 128x32 (I2C: SDA=GPIO15, SCK/SCL=GPIO16)
+# =========================
+i2c:
+  sda: GPIO15
+  scl: GPIO16
+  scan: true
+  frequency: 400kHz
+  id: bus_a
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+font:
+  - file: "C:/Windows/Fonts/seguisb.ttf"
+    id: font_oled_big
+    size: 24
+    glyphs: "0123456789:-.+ °C%"
+  - file: "C:/Windows/Fonts/seguisb.ttf"
+    id: font_oled_med
+    size: 18
+    glyphs: "0123456789+-°C."
+  - file: "C:/Windows/Fonts/seguisb.ttf"
+    id: font_oled_small
+    size: 11
+    glyphs: ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyzАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя…—°'
+
+display:
+  - platform: ssd1306_i2c
+    id: oled_display
+    model: "SSD1306 128x32"
+    i2c_id: bus_a
+    address: 0x3C
+    update_interval: 100ms
+    lambda: |-
+      static uint16_t anim = 0;
+      static float smooth_amp = 1.5f;
+      static float wave_phase = 0.0f;
+      anim++;
+      int st = id(va_ui_state);
+      bool is_announcing = (id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING);
+      bool is_speaking = (st == 3) || (id(tts_started) && is_announcing);
+      bool music_on = id(yt_oled_active) || (id(ha_music_state).state == "playing") || (id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING);
+      int t_secs = id(active_timer_secs);
+
+      bool show_toast = !id(oled_toast_text).empty() && (int32_t)(id(oled_toast_until_ms) - millis()) > 0;
+      if (!id(oled_enabled).state) {
+        return;
+      }
+      if (id(ha_night_mode).state && st == 0 && !is_speaking && !id(timer_ringing) && t_secs < 0 && !music_on && !show_toast) {
+        return;
+      }
+
+      if (id(timer_ringing)) {
+        if ((anim / 6) % 2 == 0) {
+          it.filled_rectangle(0, 0, 128, 32);
+          it.print(64, 16, id(font_oled_small), COLOR_OFF, TextAlign::CENTER, "ТАЙМЕР ГОТОВ!");
+        } else {
+          it.rectangle(0, 0, 128, 32);
+          it.print(64, 16, id(font_oled_small), COLOR_ON, TextAlign::CENTER, "ТАЙМЕР ГОТОВ!");
+        }
+        return;
+      }
+
+      if (st == 1) {
+        it.rectangle(0, 0, 128, 32);
+        it.print(6, 5, id(font_oled_small), "ДЖАРВИС");
+        it.print(6, 17, id(font_oled_small), "СЛУШАЮ...");
+        int bar = std::min(44, std::max(4, id(mic_peak_window) / 220));
+        it.filled_rectangle(78, 12, bar, 8);
+        return;
+      }
+
+      if (is_speaking) {
+        int env_raw = id(tts_peak_env);
+        id(tts_peak_env) = (int)(env_raw * 0.45f);
+        float target_amp = 4.0f;
+        if (env_raw > 40) {
+          float norm = (log10f((float)env_raw) - 1.60f) / 1.35f;
+          if (norm < 0.0f) norm = 0.0f;
+          if (norm > 1.0f) norm = 1.0f;
+          target_amp = 4.0f + powf(norm, 0.70f) * 11.5f;
+        }
+        smooth_amp = smooth_amp * 0.35f + target_amp * 0.65f;
+        wave_phase += 0.62f;
+
+        const int cy = 16;
+        it.line(0, cy, 127, cy);
+
+        int px = 0, py1 = cy, py2 = cy, py3 = cy;
+        for (int x = 0; x <= 127; x += 2) {
+          float s = sinf(3.1415926f * (float)x / 127.0f);
+          float win = s * (0.35f + 0.65f * s);
+          float a = smooth_amp * win;
+          int y1 = cy - (int)roundf(a * sinf((float)x * 0.14f - wave_phase));
+          int y2 = cy - (int)roundf(a * 0.78f * sinf((float)x * 0.205f + wave_phase * 0.9f + 0.8f));
+          int y3 = cy + (int)roundf(a * 0.65f * sinf((float)x * 0.11f - wave_phase * 1.3f + 1.5f));
+          if (y1 < 0) y1 = 0; else if (y1 > 31) y1 = 31;
+          if (y2 < 0) y2 = 0; else if (y2 > 31) y2 = 31;
+          if (y3 < 0) y3 = 0; else if (y3 > 31) y3 = 31;
+          if (x > 0) {
+            it.line(px, py1, x, y1);
+            it.line(px, py2, x, y2);
+            it.line(px, py3, x, y3);
+          }
+          px = x; py1 = y1; py2 = y2; py3 = y3;
+        }
+        return;
+      } else {
+        smooth_amp = 4.0f;
+      }
+
+      if (st == 5) {
+        it.rectangle(0, 0, 128, 32);
+        it.print(6, 5, id(font_oled_small), "ШАЗАМ");
+        it.print(6, 17, id(font_oled_small), "СЛУШАЮ ТРЕК");
+        int bar = std::min(36, std::max(4, id(mic_peak_window) / 140));
+        it.filled_rectangle(86, 6, bar, 6);
+        return;
+      }
+
+      if (st == 2) {
+        it.print(6, 5, id(font_oled_small), "ДЖАРВИС");
+        int d = (anim / 4) % 4;
+        const char* dots = (d == 0) ? "ДУМАЮ" : (d == 1) ? "ДУМАЮ." : (d == 2) ? "ДУМАЮ.." : "ДУМАЮ...";
+        it.print(6, 17, id(font_oled_small), dots);
+        it.filled_circle(98 + d * 6, 22, 2);
+        return;
+      }
+
+      if (st == 4) {
+        it.print(64, 16, id(font_oled_small), TextAlign::CENTER, "ОШИБКА СЕТИ");
+        return;
+      }
+
+      if (id(boot_settled) && (int32_t)(id(vol_popup_until_ms) - millis()) > 0) {
+        int vol = (int)roundf(id(speaker_volume).state);
+        if (vol < 0) vol = 0; else if (vol > 100) vol = 100;
+        it.print(4, 2, id(font_oled_small), "ГРОМКОСТЬ");
+        it.printf(90, 2, id(font_oled_small), "%d%%", vol);
+        it.rectangle(4, 18, 120, 10);
+        int fill_w = (vol * 116) / 100;
+        if (fill_w > 0) it.filled_rectangle(6, 20, fill_w, 6);
+        return;
+      }
+
+      if (show_toast) {
+        it.rectangle(0, 0, 128, 32);
+        std::string msg = id(oled_toast_text);
+        size_t nl = msg.find('\n');
+        if (nl == std::string::npos) {
+          // Split long single-line toast by space near ~18 chars
+          size_t cut = 0;
+          int cp = 0;
+          for (size_t i = 0; i < msg.size(); i++) {
+            if ((((unsigned char)msg[i]) & 0xC0) != 0x80) cp++;
+            if (cp <= 20 && msg[i] == ' ') cut = i;
+            if (cp > 20) break;
+          }
+          if (cp > 20 && cut > 4) nl = cut;
+        }
+        if (nl != std::string::npos) {
+          std::string l1 = msg.substr(0, nl);
+          std::string l2 = msg.substr(nl + 1);
+          it.print(64, 8, id(font_oled_small), TextAlign::CENTER, l1.c_str());
+          it.print(64, 22, id(font_oled_small), TextAlign::CENTER, l2.c_str());
+        } else {
+          it.print(64, 16, id(font_oled_small), TextAlign::CENTER, msg.c_str());
+        }
+        return;
+      }
+
+      if (t_secs >= 0) {
+        int hrs = t_secs / 3600;
+        int mins = (t_secs % 3600) / 60;
+        int secs = t_secs % 60;
+        if (hrs > 0) {
+          it.printf(2, 3, id(font_oled_big), "%d:%02d", hrs, mins);
+        } else {
+          it.printf(2, 3, id(font_oled_big), "%02d:%02d", mins, secs);
+        }
+        it.print(76, 4, id(font_oled_small), "ТАЙМЕР");
+        auto now = id(ha_time).now();
+        if (now.is_valid()) {
+          it.strftime(76, 18, id(font_oled_small), "%H:%M", now);
+        } else if (!isnan(id(ha_weather_temp).state)) {
+          it.printf(76, 18, id(font_oled_small), "%.0f°C", roundf(id(ha_weather_temp).state));
+        }
+        return;
+      }
+
+      if (music_on) {
+        // Tiny pixel eighth-note icon
+        it.filled_circle(3, 10, 2);
+        it.filled_circle(9, 9, 2);
+        it.line(5, 10, 5, 3);
+        it.line(11, 9, 11, 2);
+        it.line(5, 3, 11, 2);
+
+        std::string artist;
+        std::string title;
+        if (id(yt_oled_active)) {
+          artist = id(yt_oled_artist);
+          title = id(yt_oled_title);
+        } else if (id(ha_music_state).state == "playing") {
+          artist = id(ha_music_artist).state;
+          title = id(ha_music_title).state;
+        }
+        if (artist.empty() || artist == "unknown" || artist == "unavailable") artist = "Музыка";
+        if (title.empty() || title == "unknown" || title == "unavailable") title = "Воспроизведение";
+
+        int acp_len = 0;
+        for (size_t i = 0; i < artist.size(); i++) {
+          if ((((unsigned char)artist[i]) & 0xC0) != 0x80) acp_len++;
+        }
+        char art_buf[64];
+        if (acp_len <= 11) {
+          it.print(15, 2, id(font_oled_small), artist.c_str());
+        } else {
+          std::string a_loop = artist + " - " + artist;
+          int a_mod = acp_len + 3;
+          int a_off = ((anim / 5) % a_mod);
+          size_t ab_pos = 0;
+          int a_seen = 0;
+          while (ab_pos < a_loop.size() && a_seen < a_off) {
+            ab_pos++;
+            while (ab_pos < a_loop.size() && ((((unsigned char)a_loop[ab_pos]) & 0xC0) == 0x80)) ab_pos++;
+            a_seen++;
+          }
+          int ai = 0, acp = 0;
+          for (size_t i = ab_pos; i < a_loop.size() && ai < 58; i++) {
+            unsigned char c = (unsigned char)a_loop[i];
+            if ((c & 0xC0) != 0x80) {
+              if (acp >= 12) break;
+              acp++;
+            }
+            art_buf[ai++] = a_loop[i];
+          }
+          art_buf[ai] = '\0';
+          it.print(15, 2, id(font_oled_small), art_buf);
+        }
+
+        auto now = id(ha_time).now();
+        if (now.is_valid()) {
+          it.strftime(95, 2, id(font_oled_small), "%H:%M", now);
+        }
+
+        int cp_len = 0;
+        for (size_t i = 0; i < title.size(); i++) {
+          if ((((unsigned char)title[i]) & 0xC0) != 0x80) cp_len++;
+        }
+        if (cp_len <= 19) {
+          it.print(2, 17, id(font_oled_small), title.c_str());
+        } else {
+          std::string loop_str = title + "  -  " + title;
+          int loop_cp = cp_len + 5;
+          int off = ((anim / 5) % loop_cp);
+          size_t byte_pos = 0;
+          int seen = 0;
+          while (byte_pos < loop_str.size() && seen < off) {
+            byte_pos++;
+            while (byte_pos < loop_str.size() && ((((unsigned char)loop_str[byte_pos]) & 0xC0) == 0x80)) {
+              byte_pos++;
+            }
+            seen++;
+          }
+          char trk_buf[96];
+          int ti = 0, tcp = 0;
+          for (size_t i = byte_pos; i < loop_str.size() && ti < 90; i++) {
+            unsigned char c = (unsigned char)loop_str[i];
+            if ((c & 0xC0) != 0x80) {
+              if (tcp >= 20) break;
+              tcp++;
+            }
+            trk_buf[ti++] = loop_str[i];
+          }
+          trk_buf[ti] = '\0';
+          it.print(2, 17, id(font_oled_small), trk_buf);
+        }
+        return;
+      }
+
+      if (id(mute).state) {
+        it.print(4, 4, id(font_oled_small), "МИКР.");
+        it.print(4, 17, id(font_oled_small), "ВЫКЛ");
+      } else {
+        auto now = id(ha_time).now();
+        if (now.is_valid()) {
+          it.strftime(0, 3, id(font_oled_big), "%H:%M", now);
+        } else {
+          it.print(4, 9, id(font_oled_small), "JARVIS");
+        }
+      }
+
+      if (!isnan(id(ha_weather_temp).state)) {
+        it.printf(68, 0, id(font_oled_med), "%+.0f°", roundf(id(ha_weather_temp).state));
+      } else {
+        it.print(68, 0, id(font_oled_med), "--°");
+      }
+      std::string cond = id(ha_weather_cond).state;
+      const char* cond_ru = "Погода";
+      if (cond == "sunny" || cond == "clear-night") cond_ru = "Ясно";
+      else if (cond == "partlycloudy") cond_ru = "Облачно";
+      else if (cond == "cloudy") cond_ru = "Пасмурно";
+      else if (cond == "rainy") cond_ru = "Дождь";
+      else if (cond == "pouring") cond_ru = "Ливень";
+      else if (cond == "snowy") cond_ru = "Снег";
+      else if (cond == "snowy-rainy") cond_ru = "Мокр.снег";
+      else if (cond == "fog") cond_ru = "Туман";
+      else if (cond == "lightning" || cond == "lightning-rainy") cond_ru = "Гроза";
+      else if (cond == "windy" || cond == "windy-variant") cond_ru = "Ветер";
+      it.print(68, 20, id(font_oled_small), cond_ru);
+
+# =========================
 # Встроенный RGB LED (GPIO48)
 # =========================
 light:
@@ -222,6 +773,11 @@ number:
     restore_value: true
     optimistic: true
     on_value:
+      - lambda: |-
+          if (id(boot_settled)) {
+            id(vol_popup_until_ms) = millis() + 2200;
+          }
+      - component.update: oled_display
       - if:
           condition:
             lambda: "return fabsf(id(va_media_player).volume - (x / 100.0f)) > 0.005f;"
@@ -279,6 +835,33 @@ switch:
       - micro_wake_word.disable_model: wake_hey_jarvis
       - micro_wake_word.enable_model: wake_ru_jarvis
 
+  - platform: template
+    name: "Автогромкость по шуму"
+    id: auto_volume
+    icon: mdi:volume-vibrate
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
+    name: "Экран OLED"
+    id: oled_enabled
+    icon: mdi:television-shimmer
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - component.update: oled_display
+    on_turn_off:
+      - component.update: oled_display
+
+  - platform: template
+    name: "Прерывание словом Стоп"
+    id: barge_in_stop
+    icon: mdi:hand-back-left-off
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_off:
+      - micro_wake_word.disable_model: wake_stop
+
 # =========================
 # I2S Audio (точные пины пользователя)
 # =========================
@@ -303,16 +886,20 @@ microphone:
     correct_dc_offset: true
     on_data:
       - lambda: |-
-          if (id(va).is_running() || id(timer_ringing)) return;
-          const int32_t *samples = reinterpret_cast<const int32_t *>(x.data());
-          size_t count = x.size() / 4;
-          int32_t local_peak = 0;
-          for (size_t i = 0; i < count; i += 4) {
-            int32_t s = samples[i] >> 16;
-            if (s < 0) s = -s;
-            if (s > local_peak) local_peak = s;
+          bool speaking = (id(va_ui_state) == 3) || (id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING);
+          bool allow_ring = !speaking && !id(va).is_running() && !id(timer_ringing) && !id(mute).state;
+          int32_t local_peak = jarvis_music::feed_32bit_samples(x.data(), x.size(), allow_ring);
+          if (jarvis_music::cap_active) {
+            id(mic_peak_window) = local_peak;
+            return;
           }
-          if (local_peak > id(mic_peak_window)) {
+          if (id(timer_ringing)) return;
+          if (id(va).is_running() && id(va_ui_state) != 1 && !speaking) return;
+          if (speaking) {
+            if (local_peak > id(tts_peak_env)) id(tts_peak_env) = local_peak;
+          } else if (id(va_ui_state) == 1) {
+            id(mic_peak_window) = local_peak;
+          } else if (local_peak > id(mic_peak_window)) {
             id(mic_peak_window) = local_peak;
           }
 
@@ -325,14 +912,44 @@ sensor:
     accuracy_decimals: 1
     update_interval: never
 
+  - platform: homeassistant
+    id: ha_weather_temp
+    entity_id: weather.forecast_home_assistant
+    attribute: temperature
+    internal: true
+
+text_sensor:
+  - platform: homeassistant
+    id: ha_weather_cond
+    entity_id: weather.forecast_home_assistant
+    internal: true
+  - platform: homeassistant
+    id: ha_music_state
+    entity_id: media_player.dzharvis_kolonka_test_kolonka_2
+    internal: true
+  - platform: homeassistant
+    id: ha_music_title
+    entity_id: media_player.dzharvis_kolonka_test_kolonka_2
+    attribute: media_title
+    internal: true
+  - platform: homeassistant
+    id: ha_music_artist
+    entity_id: media_player.dzharvis_kolonka_test_kolonka_2
+    attribute: media_artist
+    internal: true
+
 interval:
   - interval: 2s
     then:
       - lambda: |-
+          if (!id(boot_settled) && millis() > 6000) {
+            id(boot_settled) = true;
+          }
           int pk = id(mic_peak_window);
           id(mic_peak_window) = 0;
           if (!id(mute).state && !id(va).is_running() && !id(timer_ringing)) {
             float db = pk > 0 ? 20.0f * log10f((float)pk / 32767.0f) : -90.0f;
+            id(ambient_smooth_db) = id(ambient_smooth_db) * 0.7f + db * 0.3f;
             id(ambient_noise_db).publish_state(db);
           }
 
@@ -346,7 +963,7 @@ speaker:
     channel: mono
     bits_per_sample: 16bit
     sample_rate: 48000
-    buffer_duration: 100ms
+    buffer_duration: 150ms
     timeout: 500ms
 
   - platform: mixer
@@ -378,9 +995,9 @@ media_player:
     id: va_media_player
     name: "Колонка"
     task_stack_in_psram: true
-    volume_min: 0.55
+    volume_min: 0.12
     volume_max: 0.96
-    volume_initial: 0.70
+    volume_initial: 0.50
     announcement_pipeline:
       speaker: announcement_resampling_input
       format: FLAC
@@ -398,6 +1015,18 @@ media_player:
         file: sounds/timer_finished.wav
       - id: thinking_sound
         file: sounds/thinking.wav
+      - id: thinking_1_sound
+        file: sounds/thinking_1.wav
+      - id: thinking_2_sound
+        file: sounds/thinking_2.wav
+      - id: thinking_3_sound
+        file: sounds/thinking_3.wav
+      - id: thinking_4_sound
+        file: sounds/thinking_4.wav
+      - id: device_on_sound
+        file: sounds/device_on.wav
+      - id: device_off_sound
+        file: sounds/device_off.wav
     on_announcement:
       - mixer_speaker.apply_ducking:
           id: media_mixing_input
@@ -408,6 +1037,28 @@ media_player:
           condition:
             lambda: "return id(va_media_player).state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING && !id(va).is_running();"
           then:
+            - if:
+                condition:
+                  lambda: "return id(adaptive_vol_active);"
+                then:
+                  - lambda: "id(adaptive_vol_guard_until_ms) = millis() + 2500;"
+                  - media_player.volume_set:
+                      id: va_media_player
+                      volume: !lambda "return id(speaker_volume).state / 100.0f;"
+                  - globals.set:
+                      id: adaptive_vol_active
+                      value: "false"
+            - if:
+                condition:
+                  lambda: "return id(va_ui_state) == 3;"
+                then:
+                  - globals.set:
+                      id: va_ui_state
+                      value: "0"
+                  - globals.set:
+                      id: tts_started
+                      value: "false"
+                  - component.update: oled_display
             - mixer_speaker.apply_ducking:
                 id: media_mixing_input
                 decibel_reduction: 0
@@ -415,7 +1066,7 @@ media_player:
     on_volume:
       - if:
           condition:
-            lambda: "return fabsf(id(speaker_volume).state - roundf(x * 100.0f)) >= 0.5f;"
+            lambda: "return !id(adaptive_vol_active) && (int32_t)(millis() - id(adaptive_vol_guard_until_ms)) >= 0 && fabsf(id(speaker_volume).state - roundf(x * 100.0f)) >= 0.5f;"
           then:
             - number.set:
                 id: speaker_volume
@@ -439,8 +1090,8 @@ micro_wake_word:
     - id: wake_stop
       model: models/stop.json
       internal: true
-      probability_cutoff: 0.58
-      sliding_window_size: 4
+      probability_cutoff: 0.88
+      sliding_window_size: 6
 
   on_wake_word_detected:
     then:
@@ -487,11 +1138,31 @@ micro_wake_word:
                       condition:
                         lambda: "return !id(quiet_wake).state;"
                       then:
+                        - mixer_speaker.apply_ducking:
+                            id: media_mixing_input
+                            decibel_reduction: 24
+                            duration: 0.08s
+                        - if:
+                            condition:
+                              lambda: "return !id(ha_night_mode).state && !isnan(id(speaker_volume).state) && id(speaker_volume).state < 50.0f;"
+                            then:
+                              - lambda: "id(adaptive_vol_guard_until_ms) = millis() + 2500;"
+                              - media_player.volume_set:
+                                  id: va_media_player
+                                  volume: 0.50
                         - media_player.speaker.play_on_device_media_file:
                             id: va_media_player
                             media_file: wake_sound
                             announcement: true
                         - delay: 420ms
+                        - if:
+                            condition:
+                              lambda: "return !id(ha_night_mode).state && !isnan(id(speaker_volume).state) && id(speaker_volume).state < 50.0f;"
+                            then:
+                              - lambda: "id(adaptive_vol_guard_until_ms) = millis() + 2500;"
+                              - media_player.volume_set:
+                                  id: va_media_player
+                                  volume: !lambda "return id(speaker_volume).state / 100.0f;"
                   - voice_assistant.start:
                       wake_word: !lambda return wake_word;
 
@@ -502,16 +1173,45 @@ voice_assistant:
   id: va
   microphone:
     microphone: va_mic
-    gain_factor: 3
+    gain_factor: 5
   media_player: va_media_player
-  noise_suppression_level: 2
+  noise_suppression_level: 1
   volume_multiplier: 4.0
 
   on_listening:
     then:
+      - script.stop: thinking_sound_delay
+      - if:
+          condition:
+            lambda: "return id(thinking_played);"
+          then:
+            - globals.set:
+                id: thinking_played
+                value: "false"
+            - media_player.stop:
+                id: va_media_player
+                announcement: false
+      - micro_wake_word.stop
+      - micro_wake_word.disable_model: wake_stop
+      - if:
+          condition:
+            lambda: "return !id(fallback_hey_jarvis).state;"
+          then:
+            - micro_wake_word.disable_model: wake_hey_jarvis
+            - micro_wake_word.enable_model: wake_ru_jarvis
+          else:
+            - micro_wake_word.disable_model: wake_ru_jarvis
+            - micro_wake_word.enable_model: wake_hey_jarvis
       - globals.set:
           id: tts_started
           value: "false"
+      - globals.set:
+          id: adaptive_vol_active
+          value: "false"
+      - globals.set:
+          id: va_ui_state
+          value: "1"
+      - component.update: oled_display
       - mixer_speaker.apply_ducking:
           id: media_mixing_input
           decibel_reduction: 22
@@ -525,6 +1225,10 @@ voice_assistant:
 
   on_stt_end:
     then:
+      - globals.set:
+          id: va_ui_state
+          value: "2"
+      - component.update: oled_display
       - script.execute: thinking_sound_delay
 
   on_tts_start:
@@ -532,35 +1236,109 @@ voice_assistant:
       - globals.set:
           id: tts_started
           value: "true"
+      - globals.set:
+          id: va_ui_state
+          value: "3"
+      - component.update: oled_display
       - script.stop: thinking_sound_delay
+      - if:
+          condition:
+            lambda: "return id(thinking_played);"
+          then:
+            - globals.set:
+                id: thinking_played
+                value: "false"
+            - media_player.stop:
+                id: va_media_player
+                announcement: false
+      - if:
+          condition:
+            lambda: "return id(auto_volume).state && !id(ha_night_mode).state && !isnan(id(speaker_volume).state);"
+          then:
+            - lambda: "id(adaptive_vol_guard_until_ms) = millis() + 2500;"
+            - globals.set:
+                id: adaptive_vol_active
+                value: "true"
+            - media_player.volume_set:
+                id: va_media_player
+                volume: !lambda |-
+                  float base = id(speaker_volume).state;
+                  float adb = id(ambient_smooth_db);
+                  float target = base;
+                  if (adb < -60.0f) {
+                    target = std::max(55.0f, base - 5.0f);
+                  } else if (adb > -42.0f) {
+                    target = std::min(92.0f, base + 12.0f);
+                  }
+                  return target / 100.0f;
       - light.turn_on:
           id: status_led
           red: 0%
           green: 100%
           blue: 30%
           brightness: 40%
-      - micro_wake_word.disable_model: wake_ru_jarvis
-      - micro_wake_word.disable_model: wake_hey_jarvis
-      - micro_wake_word.enable_model: wake_stop
-      - micro_wake_word.start
+      - if:
+          condition:
+            lambda: "return id(barge_in_stop).state;"
+          then:
+            - micro_wake_word.disable_model: wake_ru_jarvis
+            - micro_wake_word.disable_model: wake_hey_jarvis
+            - micro_wake_word.enable_model: wake_stop
+            - micro_wake_word.start
 
   on_timer_started:
     then:
+      - lambda: |-
+          id(active_timer_secs) = (int) timer.seconds_left;
+          id(active_timer_name) = timer.name;
+      - component.update: oled_display
       - logger.log:
           format: "Timer started: %s (%lu s left)"
           args: ["timer.name.c_str()", "(unsigned long) timer.seconds_left"]
 
+  on_timer_updated:
+    then:
+      - lambda: |-
+          if (timer.is_active) {
+            id(active_timer_secs) = (int) timer.seconds_left;
+            id(active_timer_name) = timer.name;
+          }
+      - component.update: oled_display
+
+  on_timer_tick:
+    then:
+      - lambda: |-
+          int min_s = -1;
+          std::string tname = "";
+          for (const auto &t : timers) {
+            if (t.is_active && (min_s < 0 || (int)t.seconds_left < min_s)) {
+              min_s = (int)t.seconds_left;
+              tname = t.name;
+            }
+          }
+          id(active_timer_secs) = min_s;
+          id(active_timer_name) = tname;
+      - component.update: oled_display
+
   on_timer_cancelled:
     then:
+      - globals.set:
+          id: active_timer_secs
+          value: "-1"
       - script.execute: stop_timer_ringing
+      - component.update: oled_display
       - logger.log: "Timer cancelled"
 
   on_timer_finished:
     then:
       - logger.log: "Timer finished!"
       - globals.set:
+          id: active_timer_secs
+          value: "-1"
+      - globals.set:
           id: timer_ringing
           value: "true"
+      - component.update: oled_display
       - micro_wake_word.disable_model: wake_ru_jarvis
       - micro_wake_word.disable_model: wake_hey_jarvis
       - micro_wake_word.enable_model: wake_stop
@@ -570,6 +1348,22 @@ voice_assistant:
   on_end:
     then:
       - script.stop: thinking_sound_delay
+      - if:
+          condition:
+            lambda: "return !id(tts_started) && id(va_media_player).state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING;"
+          then:
+            - globals.set:
+                id: va_ui_state
+                value: "0"
+            - component.update: oled_display
+      - wait_until:
+          condition:
+            lambda: "return !id(va).is_running() && id(va_media_player).state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING;"
+      - if:
+          condition:
+            lambda: "return !id(timer_ringing) && !id(va).is_running();"
+          then:
+            - light.turn_off: status_led
       - micro_wake_word.disable_model: wake_stop
       - if:
           condition:
@@ -582,21 +1376,54 @@ voice_assistant:
             - micro_wake_word.enable_model: wake_hey_jarvis
       - if:
           condition:
-            lambda: "return !id(timer_ringing);"
+            lambda: "return id(va_ui_state) != 1;"
           then:
-            - light.turn_off: status_led
-      - wait_until:
-          not:
-            voice_assistant.is_running
+            - globals.set:
+                id: va_ui_state
+                value: "0"
+            - globals.set:
+                id: tts_started
+                value: "false"
+            - component.update: oled_display
+      - if:
+          condition:
+            lambda: "return id(adaptive_vol_active) && !isnan(id(speaker_volume).state);"
+          then:
+            - lambda: "id(adaptive_vol_guard_until_ms) = millis() + 2500;"
+            - media_player.volume_set:
+                id: va_media_player
+                volume: !lambda "return id(speaker_volume).state / 100.0f;"
+            - globals.set:
+                id: adaptive_vol_active
+                value: "false"
       - mixer_speaker.apply_ducking:
           id: media_mixing_input
           decibel_reduction: 0
           duration: 0.4s
-      - micro_wake_word.start
+      - if:
+          condition:
+            lambda: "return !id(va).is_running();"
+          then:
+            - micro_wake_word.start
 
   on_error:
     then:
       - script.stop: thinking_sound_delay
+      - if:
+          condition:
+            lambda: "return id(adaptive_vol_active) && !isnan(id(speaker_volume).state);"
+          then:
+            - lambda: "id(adaptive_vol_guard_until_ms) = millis() + 2500;"
+            - media_player.volume_set:
+                id: va_media_player
+                volume: !lambda "return id(speaker_volume).state / 100.0f;"
+            - globals.set:
+                id: adaptive_vol_active
+                value: "false"
+      - globals.set:
+          id: va_ui_state
+          value: "4"
+      - component.update: oled_display
       - micro_wake_word.disable_model: wake_stop
       - if:
           condition:
@@ -618,5 +1445,9 @@ voice_assistant:
           blue: 0%
           brightness: 60%
       - delay: 1s
+      - globals.set:
+          id: va_ui_state
+          value: "0"
+      - component.update: oled_display
       - light.turn_off: status_led
       - micro_wake_word.start

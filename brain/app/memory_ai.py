@@ -16,7 +16,14 @@ _LOGGER = logging.getLogger("jarvis_brain.memory_ai")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_PROXY = os.environ.get("GEMINI_PROXY", "http://127.0.0.1:10809").strip()
 EMBED_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key={GEMINI_API_KEY}"
-FLASH_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key={GEMINI_API_KEY}"
+FLASH_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={GEMINI_API_KEY}"
+FLASH_FALLBACK_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key={GEMINI_API_KEY}"
+
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+DEEPSEEK_URL = os.environ.get("DEEPSEEK_URL", "https://api.deepseek.com/v1/chat/completions").strip()
+DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip()
+OLLAMA_CHAT_URL = os.environ.get("OLLAMA_CHAT_URL", "http://127.0.0.1:11434/api/chat").strip()
+OLLAMA_FALLBACK_MODEL = os.environ.get("OLLAMA_FALLBACK_MODEL", "jarvis-qwen3b:latest").strip()
 
 _EMB_CACHE: OrderedDict[str, list[float]] = OrderedDict()
 
@@ -95,11 +102,112 @@ def _parse_json_block(raw: str) -> dict | None:
         return None
 
 
-async def extract_and_store_memory(user_text: str, assistant_text: str, db: JarvisDB) -> None:
+async def llm_generate_text(
+    prompt: str,
+    *,
+    json_mode: bool = False,
+    max_tokens: int = 400,
+    temperature: float = 0.2,
+    timeout_sec: float = 10.0,
+    gemini_key_override: str | None = None,
+    proxy_override: str | None = None,
+) -> str | None:
+    """Shared 3-tier LLM chain for background/utility tasks: 1. Gemini -> 2. DeepSeek -> 3. Local Ollama."""
+    gem_key = (gemini_key_override or GEMINI_API_KEY).strip()
+    proxy = (proxy_override if proxy_override is not None else GEMINI_PROXY).strip() or None
+    timeout = aiohttp.ClientTimeout(total=timeout_sec)
+    connector = aiohttp.TCPConnector(force_close=True)
+
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        # 1. Google Gemini
+        if gem_key:
+            gen_cfg: dict = {"maxOutputTokens": max_tokens, "temperature": temperature}
+            if json_mode:
+                gen_cfg["responseMimeType"] = "application/json"
+            payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": gen_cfg}
+            for model_name in ("gemini-3.5-flash-lite", "gemini-flash-lite-latest"):
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gem_key}"
+                try:
+                    async with session.post(
+                        url,
+                        json=payload,
+                        proxy=proxy,
+                        headers={"Content-Type": "application/json", "Connection": "close"},
+                    ) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+                            txt = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                            if txt:
+                                return txt
+                except Exception as e:
+                    _LOGGER.debug("Gemini (%s) utility call fallback: %s", model_name, e)
+
+        # 2. DeepSeek API
+        if DEEPSEEK_API_KEY:
+            ds_body: dict = {
+                "model": DEEPSEEK_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+            if json_mode:
+                ds_body["response_format"] = {"type": "json_object"}
+            try:
+                async with session.post(
+                    DEEPSEEK_URL,
+                    json=ds_body,
+                    headers={
+                        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                        "Content-Type": "application/json",
+                        "Connection": "close",
+                    },
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        txt = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                        if txt:
+                            _LOGGER.info("DeepSeek (%s) handled utility LLM task", DEEPSEEK_MODEL)
+                            return txt
+                    else:
+                        _LOGGER.warning("DeepSeek utility call HTTP %s: %s", resp.status, (await resp.text())[:150])
+            except Exception as e:
+                _LOGGER.warning("DeepSeek utility call error: %s", e)
+
+        # 3. Local Ollama
+        oll_body: dict = {
+            "model": OLLAMA_FALLBACK_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+        }
+        if json_mode:
+            oll_body["format"] = "json"
+        try:
+            async with session.post(OLLAMA_CHAT_URL, json=oll_body, timeout=aiohttp.ClientTimeout(total=18.0)) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    txt = str((data.get("message") or {}).get("content") or "").strip()
+                    if txt:
+                        _LOGGER.info("Local Ollama (%s) handled utility LLM task", OLLAMA_FALLBACK_MODEL)
+                        return txt
+        except Exception as e:
+            _LOGGER.warning("Local Ollama utility call error: %s", e)
+
+    return None
+
+
+async def extract_and_store_memory(
+    user_text: str,
+    assistant_text: str,
+    db: JarvisDB,
+    allow_turn: bool = True,
+    allow_extract: bool = True,
+    on_saved_cb=None,
+) -> None:
     """Save recent turn immediately and run background LLM memory extraction + RAG embedding."""
     u_clean = user_text.strip()
     a_clean = assistant_text.strip()
-    if not u_clean:
+    if not u_clean or not allow_turn:
         return
 
     # 1. Always update sliding short-term conversation buffer (cross-session memory)
@@ -108,8 +216,8 @@ async def extract_and_store_memory(user_text: str, assistant_text: str, db: Jarv
         if a_clean and len(a_clean) >= 2:
             db.add_turn("model", a_clean)
 
-    # 2. Extract durable user facts/preferences only on meaningful conversational turns
-    if not GEMINI_API_KEY or not _should_extract_facts(u_clean):
+    # 2. Extract durable user facts/preferences only on meaningful conversational turns by owner/family
+    if not allow_extract or not _should_extract_facts(u_clean):
         return
 
     profile_rows = db.list_profile()
@@ -133,29 +241,8 @@ async def extract_and_store_memory(user_text: str, assistant_text: str, db: Jarv
         "Если запоминать нечего — верни {\"profile_updates\": [], \"add_facts\": [], \"forget_ids\": []}."
     )
 
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"maxOutputTokens": 350, "temperature": 0.1},
-    }
-    timeout = aiohttp.ClientTimeout(total=8.0)
-    connector = aiohttp.TCPConnector(force_close=True)
-    parsed: dict | None = None
-    try:
-        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            async with session.post(
-                FLASH_URL,
-                json=payload,
-                proxy=GEMINI_PROXY or None,
-                headers={"Content-Type": "application/json", "Connection": "close"},
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                    raw_txt = "".join(p.get("text", "") for p in parts)
-                    parsed = _parse_json_block(raw_txt)
-    except Exception as e:
-        _LOGGER.debug("Memory extractor request failed: %s", e)
-        return
+    raw_txt = await llm_generate_text(prompt, json_mode=True, max_tokens=350, temperature=0.1, timeout_sec=8.0)
+    parsed: dict | None = _parse_json_block(raw_txt) if raw_txt else None
 
     if not parsed:
         return
@@ -170,6 +257,7 @@ async def extract_and_store_memory(user_text: str, assistant_text: str, db: Jarv
             db.upsert_profile(str(pu["key"]), str(pu.get("category") or "general"), str(pu["value"]))
             _LOGGER.info("Profile updated: %s = %s", pu["key"], pu["value"])
 
+    saved_any = False
     for af in parsed.get("add_facts") or []:
         if not isinstance(af, dict):
             continue
@@ -186,6 +274,56 @@ async def extract_and_store_memory(user_text: str, assistant_text: str, db: Jarv
         else:
             mid = db.add_memory(fact_txt, tags=tags_txt, embedding=emb, importance=imp)
             _LOGGER.info("Memory added #%s (emb=%s): %s", mid, bool(emb), fact_txt)
+        saved_any = True
+
+    if saved_any and on_saved_cb is not None:
+        try:
+            res_cb = on_saved_cb()
+            if asyncio.iscoroutine(res_cb):
+                await res_cb
+        except Exception:
+            pass
+
+
+async def consolidate_memories(db: JarvisDB) -> dict:
+    """Nightly cleanup: merge duplicates and remove obsolete/TV-noise facts via LLM chain."""
+    rows = db.list_memories()
+    if len(rows) < 8:
+        return {"skipped": True, "count": len(rows)}
+
+    mem_dump = "\n".join(f"- id={m['id']}: {m['fact']}" for m in rows[:80])
+    prompt = (
+        "Ты — ночной модуль консолидации памяти домашнего ассистента Джарвис.\n"
+        "Просмотри сохранённые факты о владельце/доме и найди ТОЛЬКО:\n"
+        "1) явные дубликаты (оставь более полный, старые ID удали),\n"
+        "2) случайный мусор из обрывков телепередач/видео, не относящийся к жизни владельца,\n"
+        "3) явно устаревшие или взаимоисключающие факты.\n"
+        "Будь осторожен: НЕ удаляй реальные факты о семье, доме, сервере, вкусах и планах!\n\n"
+        f"[Список фактов]:\n{mem_dump}\n\n"
+        'Верни СТРОГО JSON (без markdown): {"forget_ids": [числа], "updates": [{"id": число, "fact": "объединённый факт"}]}'
+    )
+    raw_txt = await llm_generate_text(prompt, json_mode=True, max_tokens=450, temperature=0.1, timeout_sec=12.0)
+    parsed = _parse_json_block(raw_txt) if raw_txt else None
+
+    if not parsed:
+        return {"ok": False}
+
+    deleted = 0
+    updated = 0
+    existing_ids = {m["id"] for m in rows}
+    for fid in parsed.get("forget_ids") or []:
+        if isinstance(fid, int) and fid in existing_ids:
+            db.delete_memory_by_id(fid)
+            deleted += 1
+    for upd in parsed.get("updates") or []:
+        if isinstance(upd, dict) and isinstance(upd.get("id"), int) and upd["id"] in existing_ids:
+            ft = str(upd.get("fact") or "").strip()
+            if len(ft) >= 4:
+                emb = await embed_text(ft, timeout_sec=3.0)
+                db.update_memory(upd["id"], fact=ft, embedding=emb)
+                updated += 1
+    _LOGGER.info("Nightly memory consolidation finished: deleted=%d updated=%d", deleted, updated)
+    return {"ok": True, "deleted": deleted, "updated": updated}
 
 
 async def backfill_missing_embeddings(db: JarvisDB) -> int:

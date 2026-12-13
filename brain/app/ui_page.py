@@ -160,8 +160,8 @@ DASHBOARD_HTML = """<!doctype html>
     <section class="card">
       <h2>Словарь произношения <span class="sub" id="pronCount">0</span></h2>
       <form class="inline" onsubmit="addPron(event)">
-        <input id="prWord" placeholder="слово (напр. Jarvis)" required>
-        <input id="prVal" placeholder="как читать (дж+арвис)" required>
+        <input id="prWord" placeholder="слово (напр. Artrax)" required>
+        <input id="prVal" placeholder="как читать (а+ртракс)" required>
         <button class="primary" type="submit">+</button>
       </form>
       <div id="pronList" class="scroll"></div>

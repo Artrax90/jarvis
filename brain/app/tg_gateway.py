@@ -1,26 +1,27 @@
 """Dedicated two-way Telegram bot gateway for Jarvis Brain (text + voice via Wyoming GigaAM -> HA/Jarvis)."""
 
 import asyncio
+import base64
 import json
 import logging
 import os
+import re
 import struct
 import time
 
 import aiohttp
 
 from .features_ext import broadcast_tts_text, convert_and_broadcast_audio
-from .scheduler import JarvisScheduler
+from .memory_ai import GEMINI_API_KEY, GEMINI_PROXY
+from .scheduler import HA_AGENT_ID, HA_TOKEN, HA_URL, JarvisScheduler
 from .server_inspector import inspect_remote_server, parse_server_intent
 
 _LOGGER = logging.getLogger("jarvis_brain.tg_gateway")
 
 
-async def _stt_pcm_wyoming(pcm: bytes, host: str | None = None, port: int | None = None) -> str:
+async def _stt_pcm_wyoming(pcm: bytes, host: str = "127.0.0.1", port: int = 10305) -> str:
     """Send 16kHz 16-bit mono PCM directly to Wyoming STT (GigaAM) and return transcript."""
-    stt_host = host or os.environ.get("WYOMING_UPSTREAM_HOST", "127.0.0.1")
-    stt_port = port or int(os.environ.get("WYOMING_UPSTREAM_PORT", "10305"))
-    reader, writer = await asyncio.open_connection(stt_host, stt_port)
+    reader, writer = await asyncio.open_connection(host, port)
     try:
         async def _send_evt(etype: str, data: dict | None = None, payload: bytes = b"") -> None:
             hdr: dict = {"type": etype}
@@ -77,9 +78,27 @@ async def _ogg_to_pcm16(ogg_bytes: bytes) -> bytes:
     return out or b""
 
 
-async def _ask_ha_jarvis(text: str, conv_id: str, scheduler: JarvisScheduler) -> str:
-    """Route a message through Home Assistant conversation agent (configured in Web UI)."""
-    return await scheduler.call_ha_conversation(text, conv_id)
+async def _ask_ha_jarvis(text: str, conv_id: str) -> str:
+    """Route a message through Home Assistant conversation.dzharvis (which includes jarvis-brain + smart home)."""
+    headers = {"Authorization": f"Bearer {HA_TOKEN}", "Content-Type": "application/json"}
+    payload = {
+        "text": text,
+        "language": "ru",
+        "agent_id": HA_AGENT_ID,
+        "conversation_id": conv_id,
+    }
+    timeout = aiohttp.ClientTimeout(total=45)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(f"{HA_URL}/api/conversation/process", json=payload, headers=headers) as resp:
+            if resp.status >= 300:
+                body = await resp.text()
+                _LOGGER.warning("HA conversation/process %s: %s", resp.status, body[:200])
+                return "Не удалось связаться с ядром Джарвиса в Home Assistant."
+            data = await resp.json()
+            speech = (
+                ((data.get("response") or {}).get("speech") or {}).get("plain") or {}
+            ).get("speech", "")
+            return str(speech or "Готово, сэр.").strip()
 
 
 class JarvisTelegramGateway:
@@ -256,7 +275,7 @@ class JarvisTelegramGateway:
                     "chat_id": chat_id,
                     "text": (
                         "🖥 Сохранённых SSH-серверов пока нет.\n"
-                        "Напишите так: «У меня есть сервер 10.0.0.10, логин root, пароль ..., сходи посмотри что с ним» — и я сохраню его зашифрованным и проверю."
+                        "Напишите так: «У меня есть сервер 192.168.1.50, логин root, пароль ..., сходи посмотри что с ним» — и я сохраню его зашифрованным и проверю."
                     ),
                 })
                 return
@@ -307,7 +326,7 @@ class JarvisTelegramGateway:
                     hint = (
                         f"Уточните сервер: {', '.join(s['name'] for s in all_srvs)}"
                         if all_srvs
-                        else "Сервер ещё не сохранён. Напишите: «У меня есть сервер 10.0.0.10, логин root, пароль ...»."
+                        else "Сервер ещё не сохранён. Напишите: «У меня есть сервер 192.168.1.50, логин root, пароль ...»."
                     )
                     await self._tg_api(session, tok, "sendMessage", {"chat_id": chat_id, "text": hint})
                     return
@@ -331,10 +350,88 @@ class JarvisTelegramGateway:
         }.get(low, t)
 
         await self._tg_api(session, tok, "sendChatAction", {"chat_id": chat_id, "action": "typing"})
-        reply = await _ask_ha_jarvis(mapped, f"tg_jarvis_{chat_id}", self.scheduler)
+        reply = await _ask_ha_jarvis(mapped, f"tg_jarvis_{chat_id}")
         await self._tg_api(session, tok, "sendMessage", {
             "chat_id": chat_id,
             "text": reply,
+            "reply_markup": self._quick_keyboard(),
+        })
+
+    async def _handle_photo(self, session: aiohttp.ClientSession, tok: str, chat_id: str, msg: dict) -> None:
+        photos = msg.get("photo") or []
+        if not photos:
+            return
+        fid = photos[-1].get("file_id")
+        if not fid:
+            return
+        caption = str(msg.get("caption") or "").strip()
+        await self._tg_api(session, tok, "sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        f_info = await self._tg_api(session, tok, "getFile", {"file_id": fid})
+        fpath = ((f_info or {}).get("result") or {}).get("file_path")
+        if not fpath:
+            await self._tg_api(session, tok, "sendMessage", {"chat_id": chat_id, "text": "Не удалось скачать фото из Telegram."})
+            return
+        async with session.get(f"https://api.telegram.org/file/bot{tok}/{fpath}") as resp:
+            if resp.status >= 300:
+                await self._tg_api(session, tok, "sendMessage", {"chat_id": chat_id, "text": "Ошибка загрузки фото."})
+                return
+            img_bytes = await resp.read()
+
+        if not GEMINI_API_KEY:
+            await self._tg_api(session, tok, "sendMessage", {"chat_id": chat_id, "text": "Ключ Gemini API не настроен для анализа фото."})
+            return
+
+        prompt_txt = (
+            f"Ты — Джарвис. Проанализируй изображение и ответь пользователю по-русски чётко и по делу (без лишней воды).\n"
+            + (f"Вопрос/подпись пользователя: {caption}" if caption else "Опиши, что на изображении. Если там текст, показания приборов, схема или ошибка — перечисли ключевые цифры и детали.")
+        )
+        payload = {
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": prompt_txt},
+                    {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(img_bytes).decode("ascii")}},
+                ],
+            }],
+            "generationConfig": {"maxOutputTokens": 600, "temperature": 0.2},
+        }
+        reply = ""
+        for model_name in ("gemini-3.5-flash-lite", "gemini-flash-lite-latest"):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+            try:
+                async with session.post(
+                    url,
+                    json=payload,
+                    proxy=GEMINI_PROXY or None,
+                    timeout=aiohttp.ClientTimeout(total=20),
+                    headers={"Content-Type": "application/json"},
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+                        reply = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                        if reply:
+                            break
+            except Exception as ex:
+                _LOGGER.warning("TG vision (%s) failed: %s", model_name, ex)
+
+        if not reply:
+            reply = "Не удалось проанализировать фото, попробуйте чуть позже."
+        else:
+            try:
+                self.db.set_setting(
+                    "last_tg_photo_context",
+                    json.dumps({"ts": time.time(), "caption": caption, "summary": reply[:700]}, ensure_ascii=False),
+                )
+                u_turn = f"[Фото в Telegram{': ' + caption if caption else ''}]"
+                self.db.add_turn("user", u_turn)
+                self.db.add_turn("model", reply[:500])
+            except Exception:
+                pass
+
+        await self._tg_api(session, tok, "sendMessage", {
+            "chat_id": chat_id,
+            "text": reply[:3900],
             "reply_markup": self._quick_keyboard(),
         })
 
@@ -370,7 +467,7 @@ class JarvisTelegramGateway:
         if not transcript:
             await self._tg_api(session, tok, "sendMessage", {"chat_id": chat_id, "text": "Не удалось разобрать голосовое сообщение."})
             return
-        reply = await _ask_ha_jarvis(transcript, f"tg_jarvis_{chat_id}", self.scheduler)
+        reply = await _ask_ha_jarvis(transcript, f"tg_jarvis_{chat_id}")
         await self._tg_api(session, tok, "sendMessage", {
             "chat_id": chat_id,
             "text": f"🎤 «{transcript}»\n\n{reply}",
@@ -441,6 +538,8 @@ class JarvisTelegramGateway:
                             await self._handle_text(session, tok, cid, msg["text"])
                         elif msg.get("voice"):
                             await self._handle_voice(session, tok, cid, msg["voice"])
+                        elif msg.get("photo"):
+                            await self._handle_photo(session, tok, cid, msg)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:

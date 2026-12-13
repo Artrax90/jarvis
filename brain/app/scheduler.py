@@ -8,9 +8,13 @@ import os
 import re
 import time
 
+from urllib.parse import urlparse
+
 import aiohttp
 
 from .db import JarvisDB
+from .memory_ai import consolidate_memories
+from .yt_music import yt_music
 
 _LOGGER = logging.getLogger("jarvis_brain.scheduler")
 
@@ -23,13 +27,15 @@ def next_morning_ts(now: datetime | None = None, hour: int = 7, minute: int = 30
         target += timedelta(days=1)
     return target.timestamp()
 
-HA_URL = os.environ.get("HA_URL", "http://homeassistant.local:8123").rstrip("/")
+HA_URL = os.environ.get("HA_URL", "http://192.168.1.144").rstrip("/")
 HA_TOKEN = os.environ.get("HA_TOKEN", "")
-HA_AGENT_ID = os.environ.get("HA_AGENT_ID", "conversation.jarvis")
-DEFAULT_SATELLITE = os.environ.get("DEFAULT_SATELLITE", "assist_satellite.jarvis_speaker")
-DEFAULT_MEDIA_PLAYER = os.environ.get("DEFAULT_MEDIA_PLAYER", "media_player.jarvis_speaker")
-QUIET_WAKE_SWITCH = os.environ.get("QUIET_WAKE_SWITCH", "")
-BUTLER_AC_ENTITY = os.environ.get("BUTLER_AC_ENTITY", "")
+HA_AGENT_ID = os.environ.get("HA_AGENT_ID", "conversation.dzharvis")
+DEFAULT_SATELLITE = os.environ.get("DEFAULT_SATELLITE", "assist_satellite.dzharvis_kolonka_test_assist_satellite")
+DEFAULT_MEDIA_PLAYER = os.environ.get("DEFAULT_MEDIA_PLAYER", "media_player.dzharvis_kolonka_test_kolonka")
+QUIET_WAKE_SWITCH = os.environ.get("QUIET_WAKE_SWITCH", "switch.dzharvis_kolonka_test_tikhii_otklik")
+BUTLER_AC_ENTITY = os.environ.get("BUTLER_AC_ENTITY", "switch.konditsioner")
+WLED_URL = os.environ.get("WLED_URL", "http://192.168.1.150").rstrip("/")
+ESP32_IP = os.environ.get("ESP32_IP", "192.168.1.117").strip()
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 
@@ -48,6 +54,7 @@ class JarvisScheduler:
         self._last_butler_ts: float = 0.0
         self._last_svc_check_ts: float = 0.0
         self._svc_fail_counts: dict[str, int] = {}
+        self._svc_down_alerted: set[str] = set()
         self.svc_status: dict[str, bool] = {}
         self._open_since: dict[str, float] = {}
         self._power_active: set[str] = set()
@@ -56,48 +63,15 @@ class JarvisScheduler:
         self._last_entity_states: dict[str, str] = {}
         self._noise_hits: int = 0
         self._vacuum_busy: bool = False
-        self._detected_noise_sensor: str = ""
         self._last_noise_sample_ts: float = 0.0
         self._last_adaptive_ts: float = 0.0
         self._last_adaptive_cutoff: int | None = None
         self._music_stopped_since: float = 0.0
-        self._wake_number_eid: str = ""
+        self._wake_number_eid: str = "number.dzharvis_kolonka_test_porog_dzharvisa"
         self._mass_mp_eid: str = ""
-        self.current_wake_cutoff: int = 78
+        self.current_wake_cutoff: int = 86
         self.is_music_playing: bool = False
         self.latest_noise_db: float | None = None
-
-    def get_ha_url(self) -> str:
-        return (self.db.get_setting("ha_url", "") or HA_URL).strip().rstrip("/")
-
-    def get_ha_token(self) -> str:
-        return (self.db.get_setting("ha_token", "") or HA_TOKEN).strip()
-
-    def get_ha_agent_id(self) -> str:
-        return (self.db.get_setting("ha_agent_id", "") or HA_AGENT_ID).strip()
-
-    def get_default_satellite(self) -> str:
-        return (self.db.get_setting("ha_satellite", "") or DEFAULT_SATELLITE).strip()
-
-    def get_default_media_player(self) -> str:
-        return (self.db.get_setting("ha_media_player", "") or DEFAULT_MEDIA_PLAYER).strip()
-
-    def get_noise_sensor(self) -> str:
-        explicit = (self.db.get_setting("ha_noise_sensor", "") or os.environ.get("HA_NOISE_SENSOR", "")).strip()
-        if explicit:
-            return explicit
-        if self._detected_noise_sensor:
-            return self._detected_noise_sensor
-        sat = self.get_default_satellite()
-        slug = sat.replace("assist_satellite.", "").replace("_assist_satellite", "")
-        return f"sensor.{slug}_uroven_shuma_v_komnate"
-
-    def get_quiet_wake_switch(self) -> str:
-        if QUIET_WAKE_SWITCH:
-            return QUIET_WAKE_SWITCH
-        sat = self.get_default_satellite()
-        slug = sat.replace("assist_satellite.", "").replace("_assist_satellite", "")
-        return f"switch.{slug}_tikhii_otklik"
 
     def is_night_active(self, now: datetime | None = None) -> bool:
         now = now or datetime.now()
@@ -181,7 +155,7 @@ class JarvisScheduler:
         await asyncio.sleep(0.25)
         await self._ha_post(
             "/api/services/media_player/volume_set",
-            {"entity_id": self.get_default_media_player(), "volume_level": 0.50},
+            {"entity_id": DEFAULT_MEDIA_PLAYER, "volume_level": 0.50},
         )
 
     def get_telegram_credentials(self) -> tuple[str, str]:
@@ -213,16 +187,41 @@ class JarvisScheduler:
         )
         return False, "telegram_not_configured"
 
+    async def send_telegram_photo(
+        self,
+        photo_bytes: bytes,
+        caption: str = "",
+        filename: str = "jarvis_image.jpg",
+    ) -> tuple[bool, str]:
+        """Send an image buffer to the configured Telegram chat via sendPhoto."""
+        tok, cid = self.get_telegram_credentials()
+        if not (tok and cid):
+            return False, "telegram_not_configured"
+        url = f"https://api.telegram.org/bot{tok}/sendPhoto"
+        form = aiohttp.FormData()
+        form.add_field("chat_id", cid)
+        if caption:
+            form.add_field("caption", caption[:1024])
+        form.add_field("photo", photo_bytes, filename=filename, content_type="image/jpeg")
+        timeout = aiohttp.ClientTimeout(total=20)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, data=form) as resp:
+                    if resp.status < 300:
+                        return True, "sent"
+                    body = await resp.text()
+                    _LOGGER.warning("Telegram sendPhoto failed %s: %s", resp.status, body[:200])
+                    return False, f"http_{resp.status}"
+        except Exception as e:
+            _LOGGER.warning("Telegram sendPhoto error: %s", e)
+            return False, "network_error"
+
     async def _ha_post(self, path: str, payload: dict) -> dict | list | None:
-        ha_url = self.get_ha_url()
-        ha_tok = self.get_ha_token()
-        if not ha_url or not ha_tok:
-            return None
-        headers = {"Authorization": f"Bearer {ha_tok}", "Content-Type": "application/json"}
+        headers = {"Authorization": f"Bearer {HA_TOKEN}", "Content-Type": "application/json"}
         timeout = aiohttp.ClientTimeout(total=25)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(f"{ha_url}{path}", json=payload, headers=headers) as resp:
+                async with session.post(f"{HA_URL}{path}", json=payload, headers=headers) as resp:
                     if resp.status < 300:
                         return await resp.json()
                     txt = await resp.text()
@@ -231,16 +230,12 @@ class JarvisScheduler:
             _LOGGER.warning("HA POST %s failed: %s", path, e)
         return None
 
-    async def _ha_get(self, path: str) -> dict | list | None:
-        ha_url = self.get_ha_url()
-        ha_tok = self.get_ha_token()
-        if not ha_url or not ha_tok:
-            return None
-        headers = {"Authorization": f"Bearer {ha_tok}"}
+    async def _ha_get(self, path: str) -> dict | None:
+        headers = {"Authorization": f"Bearer {HA_TOKEN}"}
         timeout = aiohttp.ClientTimeout(total=10)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(f"{ha_url}{path}", headers=headers) as resp:
+                async with session.get(f"{HA_URL}{path}", headers=headers) as resp:
                     if resp.status < 300:
                         return await resp.json()
         except Exception as e:
@@ -248,10 +243,10 @@ class JarvisScheduler:
         return None
 
     async def call_ha_conversation(self, text: str, conv_id: str = "jarvis_routine") -> str:
-        """Run a text instruction through the configured Home Assistant conversation agent."""
+        """Run a text instruction through Home Assistant conversation.dzharvis."""
         res = await self._ha_post(
             "/api/conversation/process",
-            {"text": text, "language": "ru", "agent_id": self.get_ha_agent_id(), "conversation_id": conv_id},
+            {"text": text, "language": "ru", "agent_id": HA_AGENT_ID, "conversation_id": conv_id},
         )
         if isinstance(res, dict):
             sp = (((res.get("response") or {}).get("speech") or {}).get("plain") or {}).get("speech", "")
@@ -292,8 +287,8 @@ class JarvisScheduler:
                 )
 
     async def _fire_reminder(self, rem: dict) -> None:
-        sat = rem.get("satellite_entity") or self.get_default_satellite()
-        mp = rem.get("media_player_entity") or self.get_default_media_player()
+        sat = rem.get("satellite_entity") or DEFAULT_SATELLITE
+        mp = rem.get("media_player_entity") or DEFAULT_MEDIA_PLAYER
         msg = f"Напоминание, сэр: {rem['text']}."
         # If DND / cinema / late night is active, buffer long-horizon reminders silently unless created very recently (< 1h)
         created_recently = False
@@ -322,7 +317,7 @@ class JarvisScheduler:
         _LOGGER.info("Executing scheduled action #%s quietly: %s", act["id"], cmd)
         res = await self._ha_post(
             "/api/conversation/process",
-            {"text": cmd, "language": "ru", "agent_id": self.get_ha_agent_id()},
+            {"text": cmd, "language": "ru", "agent_id": HA_AGENT_ID},
         )
         if isinstance(res, dict):
             speech = (
@@ -364,7 +359,7 @@ class JarvisScheduler:
         if not force and self._last_quiet_state is active:
             return
         svc = "turn_on" if active else "turn_off"
-        res = await self._ha_post(f"/api/services/switch/{svc}", {"entity_id": self.get_quiet_wake_switch()})
+        res = await self._ha_post(f"/api/services/switch/{svc}", {"entity_id": QUIET_WAKE_SWITCH})
         if res is not None:
             self._last_quiet_state = active
 
@@ -374,7 +369,7 @@ class JarvisScheduler:
             self._last_sleep_fade_vol = None
             return
         rem = st["trigger_at"] - now_ts
-        mp = st["media_player_entity"] or self.get_default_media_player()
+        mp = st["media_player_entity"] or DEFAULT_MEDIA_PLAYER
         orig_vol = float(st.get("orig_volume") or 0.7)
         fade_sec = max(5, int(st.get("fade_sec") or 30))
 
@@ -404,27 +399,124 @@ class JarvisScheduler:
                 self._last_sleep_fade_vol = target_vol
                 await self._ha_post("/api/services/media_player/volume_set", {"entity_id": mp, "volume_level": target_vol})
 
+    async def push_oled_toast(self, msg: str, duration_ms: int = 3500) -> None:
+        clean = str(msg or "").strip()
+        if not clean:
+            return
+        await self._ha_post(
+            "/api/services/esphome/esp32_s3_jarvis_test_show_oled_toast",
+            {"msg": clean[:64], "duration_ms": int(duration_ms)},
+        )
+
     async def _notify_butler_event(self, source: str, voice_msg: str, short_msg: str, now: datetime) -> None:
         if self.is_dnd_active(now):
             self.db.add_deferred_notification(source, short_msg)
             await self.send_telegram(f"[{source}] {short_msg}")
             return
+        asyncio.create_task(self.push_oled_toast(short_msg, duration_ms=4000))
         await self._announce_with_optional_volume(
-            self.get_default_satellite(), self.get_default_media_player(), message=voice_msg
+            DEFAULT_SATELLITE, DEFAULT_MEDIA_PLAYER, message=voice_msg
         )
 
+    async def pulse_wled_alert(self, rgb: tuple[int, int, int] = (255, 40, 0), flashes: int = 2) -> bool:
+        """Briefly flash the WLED strip with an alert color and restore its previous state."""
+        if not WLED_URL:
+            return False
+        timeout = aiohttp.ClientTimeout(total=2.5)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                async with sess.get(f"{WLED_URL}/json/state") as r:
+                    if r.status != 200:
+                        return False
+                    prev = await r.json()
+                prev_on = bool(prev.get("on", False))
+                prev_bri = int(prev.get("bri", 128) or 128)
+                prev_ps = prev.get("ps", -1)
+                prev_segs = prev.get("seg") if isinstance(prev.get("seg"), list) else []
+                s0 = prev_segs[0] if prev_segs and isinstance(prev_segs[0], dict) else {}
+                restore_payload: dict = {"on": prev_on, "bri": prev_bri, "transition": 3}
+                if isinstance(prev_ps, int) and prev_ps > 0:
+                    restore_payload["ps"] = prev_ps
+                elif s0:
+                    restore_seg: dict = {"id": int(s0.get("id", 0))}
+                    for k in ("col", "fx", "sx", "ix", "pal"):
+                        if k in s0:
+                            restore_seg[k] = s0[k]
+                    restore_payload["seg"] = [restore_seg]
+
+                for _ in range(max(1, min(5, flashes))):
+                    await sess.post(
+                        f"{WLED_URL}/json/state",
+                        json={"on": True, "bri": 210, "transition": 0, "seg": [{"id": 0, "fx": 0, "col": [list(rgb)]}]},
+                    )
+                    await asyncio.sleep(0.28)
+                    await sess.post(f"{WLED_URL}/json/state", json={"on": False, "transition": 0})
+                    await asyncio.sleep(0.20)
+
+                await sess.post(f"{WLED_URL}/json/state", json=restore_payload)
+            return True
+        except Exception as e:
+            _LOGGER.debug("pulse_wled_alert failed: %s", e)
+            return False
+
+    async def _update_service_health(
+        self,
+        label: str,
+        key: str,
+        target_desc: str,
+        up: bool,
+        now: datetime,
+        now_ts: float,
+        allow_speech_alert: bool = True,
+        allow_wled_pulse: bool = True,
+        notify_alerts: bool = True,
+    ) -> None:
+        self.svc_status[label] = up
+        if not notify_alerts:
+            self._svc_fail_counts.pop(key, None)
+            self._svc_down_alerted.discard(key)
+            self._last_alert_ts.pop(key, None)
+            return
+        if up:
+            self._svc_fail_counts[key] = 0
+            if key in self._svc_down_alerted:
+                self._svc_down_alerted.discard(key)
+                self._last_alert_ts.pop(key, None)
+                await self.send_telegram(f"✅ Восстановлено: {label} ({target_desc}) снова в сети.")
+            return
+        cnt = self._svc_fail_counts.get(key, 0) + 1
+        self._svc_fail_counts[key] = cnt
+        if cnt >= 2 and key not in self._svc_down_alerted and (now_ts - self._last_alert_ts.get(key, 0)) >= 1800:
+            self._last_alert_ts[key] = now_ts
+            self._svc_down_alerted.add(key)
+            msg = f"Узел {label} ({target_desc}) не отвечает."
+            await self.send_telegram(f"⚠️ Алерт инфраструктуры: {msg}")
+            if allow_wled_pulse and self.svc_status.get("Подсветка WLED", True) and not self.is_night_active(now):
+                asyncio.create_task(self.pulse_wled_alert((255, 60, 0), flashes=2))
+            if allow_speech_alert:
+                await self._notify_butler_event("сервер", f"Внимание: {msg}", msg, now)
+            else:
+                self.db.add_deferred_notification("сервер", msg)
+
     async def _check_core_services(self, now: datetime, now_ts: float) -> None:
-        tts_host = os.environ.get("WYOMING_TTS_HOST", "127.0.0.1")
-        piper_host = os.environ.get("PIPER_HOST", "127.0.0.1")
-        asr_host = os.environ.get("WYOMING_UPSTREAM_HOST", "127.0.0.1")
-        ma_host = os.environ.get("MUSIC_ASSISTANT_HOST", "127.0.0.1")
+        ha_parsed = urlparse(HA_URL)
+        ha_host = ha_parsed.hostname or "192.168.1.144"
+        ha_port = ha_parsed.port or (443 if ha_parsed.scheme == "https" else 80)
+        wled_parsed = urlparse(WLED_URL)
+        wled_host = wled_parsed.hostname or "192.168.1.150"
+        wled_port = wled_parsed.port or 80
+
+        # Do NOT raw-TCP probe ESP32 port 6053: closing a bare socket triggers ESPHome API disconnect hooks mid-TTS.
         targets = [
-            ("TTS-шлюз (F5)", tts_host, int(os.environ.get("WYOMING_TTS_PORT", "10200"))),
-            ("Piper TTS", piper_host, int(os.environ.get("PIPER_PORT", "10201"))),
-            ("GigaAM ASR", asr_host, int(os.environ.get("WYOMING_UPSTREAM_PORT", "10305"))),
-            ("Music Assistant", ma_host, 8095),
+            ("TTS-шлюз (F5)", "127.0.0.1", 10200, True),
+            ("Piper TTS", "127.0.0.1", 10201, True),
+            ("GigaAM ASR", "127.0.0.1", 10305, True),
+            ("Music Assistant", "127.0.0.1", 8095, True),
+            ("Home Assistant", ha_host, ha_port, True),
+            # Optional room peripherals (often powered off intentionally): track UI status only, never alert.
+            ("Подсветка WLED", wled_host, wled_port, False),
         ]
-        for label, host, port in targets:
+        for label, host, port, notify_alerts in targets:
             up = False
             try:
                 _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=1.5)
@@ -433,21 +525,31 @@ class JarvisScheduler:
                 up = True
             except Exception:
                 up = False
-            key = f"svc:{port}"
-            self.svc_status[label] = up
-            if up:
-                self._svc_fail_counts[key] = 0
-            else:
-                cnt = self._svc_fail_counts.get(key, 0) + 1
-                self._svc_fail_counts[key] = cnt
-                if cnt >= 2 and (now_ts - self._last_alert_ts.get(key, 0)) >= 1800:
-                    self._last_alert_ts[key] = now_ts
-                    msg = f"Сервис {label} на порту {port} не отвечает."
-                    await self.send_telegram(f"Алерт VM200: {msg}")
-                    if port not in (10200, 10201):
-                        await self._notify_butler_event("сервер", f"Внимание: {msg}", msg, now)
-                    else:
-                        self.db.add_deferred_notification("сервер", msg)
+            await self._update_service_health(
+                label=label,
+                key=f"svc:{host}:{port}",
+                target_desc=f"{host}:{port}",
+                up=up,
+                now=now,
+                now_ts=now_ts,
+                allow_speech_alert=(port not in (10200, 10201) and host != ha_host),
+                allow_wled_pulse=(host != wled_host),
+                notify_alerts=notify_alerts,
+            )
+
+        if self.svc_status.get("Home Assistant"):
+            sat_st = await self._ha_get(f"/api/states/{DEFAULT_SATELLITE}")
+            esp_up = isinstance(sat_st, dict) and str(sat_st.get("state") or "") not in ("unavailable", "unknown", "")
+            await self._update_service_health(
+                label="Колонка ESP32",
+                key=f"svc:{ESP32_IP}:ha",
+                target_desc=f"{ESP32_IP} (HA)",
+                up=esp_up,
+                now=now,
+                now_ts=now_ts,
+                allow_speech_alert=False,
+                allow_wled_pulse=True,
+            )
 
     async def _tick_butler(self, now: datetime, now_ts: float) -> None:
         if self.db.get_setting("butler_enabled", "1") != "1":
@@ -546,54 +648,33 @@ class JarvisScheduler:
                             msg = f"загрузка {kind} на сервере {round(val)} процентов"
                             await self._notify_butler_event("сервер", f"Предупреждение сервера: {msg}.", msg, now)
 
-            # 3b. Refresh vacuum, adaptive entities, & ambient noise reading + 24h sample
+            # 3b. Refresh vacuum, adaptive entities, & ambient noise reading + 24h history sample
             self._vacuum_busy = any(
                 str(s.get("entity_id", "")).startswith("vacuum.") and s.get("state") == "cleaning" for s in states
             )
-            wake_num = next(
-                (
-                    s for s in states
-                    if str(s.get("entity_id", "")).startswith("number.")
-                    and ("porog" in str(s.get("entity_id", "")) or "wake_cutoff" in str(s.get("entity_id", "")))
-                ),
-                None,
-            )
+            wake_num = next((s for s in states if "porog_dzharvisa" in str(s.get("entity_id", ""))), None)
             if wake_num:
                 self._wake_number_eid = str(wake_num["entity_id"])
                 try:
                     self.current_wake_cutoff = round(float(wake_num["state"]))
                 except (TypeError, ValueError):
                     pass
-            def_mp = self.get_default_media_player()
             mass_st = next(
                 (
                     s for s in states
                     if str(s.get("entity_id", "")).startswith("media_player.")
-                    and s.get("entity_id") != def_mp
-                    and ((s.get("attributes") or {}).get("mass_player_type") is not None)
+                    and s.get("entity_id") != DEFAULT_MEDIA_PLAYER
+                    and ("kolonka" in str(s.get("entity_id", "")) or (s.get("attributes") or {}).get("mass_player_type") is not None)
                 ),
                 None,
             )
             if mass_st:
                 self._mass_mp_eid = str(mass_st["entity_id"])
 
-            noise_eid = self.get_noise_sensor()
-            noise_st = next((s for s in states if s.get("entity_id") == noise_eid), None)
-            if not noise_st:
-                noise_st = next(
-                    (
-                        s for s in states
-                        if str(s.get("entity_id", "")).startswith("sensor.")
-                        and (
-                            "uroven_shuma" in str(s.get("entity_id", ""))
-                            or "ambient_noise" in str(s.get("entity_id", ""))
-                            or (s.get("attributes") or {}).get("unit_of_measurement") == "dBFS"
-                        )
-                    ),
-                    None,
-                )
-                if noise_st and noise_st.get("entity_id"):
-                    self._detected_noise_sensor = str(noise_st["entity_id"])
+            noise_st = next(
+                (s for s in states if s.get("entity_id") == "sensor.dzharvis_kolonka_test_uroven_shuma_v_komnate"),
+                None,
+            )
             if noise_st and noise_st.get("state") not in ("unavailable", "unknown", None):
                 try:
                     ndb = round(float(noise_st["state"]), 1)
@@ -656,15 +737,21 @@ class JarvisScheduler:
                     if self.is_dnd_active(now):
                         self.db.add_deferred_notification("привычки", msg)
                     else:
-                        sat = w.get("satellite_entity") or self.get_default_satellite()
-                        mp = w.get("media_player_entity") or self.get_default_media_player()
+                        sat = w.get("satellite_entity") or DEFAULT_SATELLITE
+                        mp = w.get("media_player_entity") or DEFAULT_MEDIA_PLAYER
                         await self._announce_with_optional_volume(sat, mp, message=f"Напоминание, сэр: {msg}.")
+
+        # 5. Nightly memory consolidation (around 03:30 AM)
+        if now.hour == 3 and 25 <= now.minute <= 45:
+            if self.db.get_setting("last_memory_consolidation_date", "") != today_str:
+                self.db.set_setting("last_memory_consolidation_date", today_str)
+                asyncio.create_task(consolidate_memories(self.db))
 
     async def _ring_alarm_loop(self, alarm: dict) -> None:
         self.is_alarm_ringing = True
         self._alarm_dismissed.clear()
-        sat = alarm.get("satellite_entity") or self.get_default_satellite()
-        mp = alarm.get("media_player_entity") or self.get_default_media_player()
+        sat = alarm.get("satellite_entity") or DEFAULT_SATELLITE
+        mp = alarm.get("media_player_entity") or DEFAULT_MEDIA_PLAYER
         media_q = (alarm.get("media_query") or "").strip()
         media_t = (alarm.get("media_type") or "").strip()
 
@@ -712,7 +799,7 @@ class JarvisScheduler:
                 await self._announce_with_optional_volume(
                     sat,
                     mp,
-                    media_id=f"{self.get_ha_url()}/local/alarm_chime.wav",
+                    media_id=f"{HA_URL}/local/alarm_chime.wav",
                     temp_volume=cur_v,
                 )
                 if self._alarm_dismissed.is_set():
@@ -729,37 +816,80 @@ class JarvisScheduler:
         finally:
             self.is_alarm_ringing = False
 
-    async def _tick_adaptive_wake(self, now_ts: float) -> None:
-        if (now_ts - self._last_adaptive_ts) < 4.0:
+    @staticmethod
+    def _is_music_playback(st: dict | None) -> bool:
+        if not isinstance(st, dict) or st.get("state") != "playing":
+            return False
+        attrs = st.get("attributes") or {}
+        mcid = str(attrs.get("media_content_id") or "").lower()
+        if "tts_proxy" in mcid or "/api/tts" in mcid or "announce" in mcid:
+            return False
+        mtype = str(attrs.get("media_content_type") or "").lower()
+        src = str(attrs.get("source") or "").lower()
+        is_mass = (attrs.get("mass_player_type") is not None) or (attrs.get("app_id") == "music_assistant") or ("music assistant" in src)
+        if is_mass:
+            # Music Assistant mirrors ESPHome speaker state='playing' during TTS/wake sounds,
+            # leaving media_position_updated_at frozen from an older session.
+            pos_upd = attrs.get("media_position_updated_at")
+            last_chg = st.get("last_changed")
+            if pos_upd and last_chg:
+                try:
+                    dt_chg = datetime.fromisoformat(str(last_chg).replace("Z", "+00:00"))
+                    dt_pos = datetime.fromisoformat(str(pos_upd).replace("Z", "+00:00"))
+                    if (dt_chg - dt_pos).total_seconds() > 20.0:
+                        return False
+                except ValueError:
+                    pass
+        elif not mcid and not attrs.get("media_title") and not attrs.get("media_artist"):
+            return False
+        return mtype == "music" or is_mass or bool(attrs.get("media_artist") or attrs.get("media_title"))
+
+    async def _tick_adaptive_wake(self, now_ts: float, force: bool = False) -> None:
+        if not force and (now_ts - self._last_adaptive_ts) < 4.0:
             return
         self._last_adaptive_ts = now_ts
         if not self._wake_number_eid:
             return
-        reqs = [self._ha_get(f"/api/states/{self.get_default_media_player()}")]
-        if self._mass_mp_eid and self._mass_mp_eid != self.get_default_media_player():
+        reqs = [
+            self._ha_get(f"/api/states/{DEFAULT_MEDIA_PLAYER}"),
+            self._ha_get("/api/states/switch.televizor"),
+            self._ha_get(f"/api/states/{DEFAULT_SATELLITE}"),
+        ]
+        if self._mass_mp_eid and self._mass_mp_eid != DEFAULT_MEDIA_PLAYER:
             reqs.append(self._ha_get(f"/api/states/{self._mass_mp_eid}"))
-        mp_states = await asyncio.gather(*reqs)
-        playing = any(isinstance(st, dict) and st.get("state") == "playing" for st in mp_states)
+        res_list = await asyncio.gather(*reqs)
+        sat_st = res_list[2]
+        if not force and isinstance(sat_st, dict) and sat_st.get("state") in ("listening", "processing", "responding"):
+            return
+        mp_states = [res_list[0], *(res_list[3:] if len(res_list) > 3 else [])]
+        tv_st = res_list[1]
+        playing = any(self._is_music_playback(st) for st in mp_states)
+        tv_on = isinstance(tv_st, dict) and tv_st.get("state") == "on"
+        cinema_on = self.is_cinema_active()
         self.is_music_playing = playing
-        if self.db.get_setting("adaptive_wake_enabled", "1") != "1":
+        if not force and self.db.get_setting("adaptive_wake_enabled", "1") != "1":
             return
         try:
-            base_cut = max(50, min(95, int(float(self.db.get_setting("wake_base_cutoff", "78") or 78))))
-            music_cut = max(50, min(90, int(float(self.db.get_setting("wake_music_cutoff", "68") or 68))))
+            base_cut = max(50, min(95, int(float(self.db.get_setting("wake_base_cutoff", "86") or 86))))
+            music_cut = max(50, min(90, int(float(self.db.get_setting("wake_music_cutoff", "80") or 80))))
+            cinema_cut = max(85, min(95, int(float(self.db.get_setting("wake_cinema_cutoff", "91") or 91))))
         except ValueError:
-            base_cut, music_cut = 78, 68
+            base_cut, music_cut, cinema_cut = 86, 80, 91
 
         target: int | None = None
-        if playing:
+        if cinema_on or tv_on:
+            self._music_stopped_since = 0.0
+            target = cinema_cut
+        elif playing:
             self._music_stopped_since = 0.0
             target = music_cut
         else:
             if self._music_stopped_since == 0.0:
                 self._music_stopped_since = now_ts
-            if (now_ts - self._music_stopped_since) >= 6.0:
+            if force or (now_ts - self._music_stopped_since) >= 6.0:
                 target = base_cut
 
-        if target is not None and self._last_adaptive_cutoff != target:
+        if target is not None and (force or self._last_adaptive_cutoff != target):
             res = await self._ha_post(
                 "/api/services/number/set_value",
                 {"entity_id": self._wake_number_eid, "value": target},
@@ -767,7 +897,10 @@ class JarvisScheduler:
             if res is not None:
                 self._last_adaptive_cutoff = target
                 self.current_wake_cutoff = target
-                _LOGGER.info("Adaptive wake threshold -> %d%% (music_playing=%s)", target, playing)
+                _LOGGER.info(
+                    "Adaptive wake threshold -> %d%% (cinema=%s, tv=%s, music=%s)",
+                    target, cinema_on, tv_on, playing,
+                )
 
     async def _tick_guard(self, now_ts: float) -> None:
         if self.db.get_setting("guard_mode", "0") != "1":
@@ -777,8 +910,8 @@ class JarvisScheduler:
             self._noise_hits = 0
             return
         noise_st, sat_st = await asyncio.gather(
-            self._ha_get(f"/api/states/{self.get_noise_sensor()}"),
-            self._ha_get(f"/api/states/{self.get_default_satellite()}"),
+            self._ha_get("/api/states/sensor.dzharvis_kolonka_test_uroven_shuma_v_komnate"),
+            self._ha_get(f"/api/states/{DEFAULT_SATELLITE}"),
         )
         if not noise_st or noise_st.get("state") in ("unavailable", "unknown", None):
             return
@@ -801,6 +934,7 @@ class JarvisScheduler:
                 self._last_alert_ts["guard_noise"] = now_ts
                 self._noise_hits = 0
                 _LOGGER.warning("Acoustic Guard triggered: %.1f dBFS (threshold %.1f dBFS)", ndb, thr_db)
+                asyncio.create_task(self.pulse_wled_alert((255, 0, 0), flashes=3))
                 ok, reason = await self.send_telegram(
                     f"🚨 Акустическая охрана: в комнате зафиксирован громкий звук ({ndb:.1f} dBFS, порог {thr_db:.0f} dBFS)."
                 )
@@ -818,10 +952,8 @@ class JarvisScheduler:
         if until_ts <= 0 or until_ts > now_ts:
             return
         label = (self.db.get_setting("focus_label", "") or "").strip()
-        def_sat = self.get_default_satellite()
-        def_mp = self.get_default_media_player()
-        sat = self.db.get_setting("focus_sat", def_sat) or def_sat
-        mp = self.db.get_setting("focus_mp", def_mp) or def_mp
+        sat = self.db.get_setting("focus_sat", DEFAULT_SATELLITE) or DEFAULT_SATELLITE
+        mp = self.db.get_setting("focus_mp", DEFAULT_MEDIA_PLAYER) or DEFAULT_MEDIA_PLAYER
         self.db.set_setting("focus_until_ts", "0")
         self.db.set_setting("focus_label", "")
         lbl_part = f" («{label}»)" if label else ""
@@ -891,6 +1023,7 @@ class JarvisScheduler:
                 await self._tick_focus(now, now_ts)
                 await self._tick_guard(now_ts)
                 await self._tick_adaptive_wake(now_ts)
+                await yt_music.tick_auto_advance(self, self.db)
                 await self.sync_quiet_wake(self.is_night_active(now))
                 if (now_ts - self._last_butler_ts) >= 20.0:
                     self._last_butler_ts = now_ts

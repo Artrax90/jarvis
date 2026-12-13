@@ -20,6 +20,8 @@ def main() -> int:
 
     patterns = [
         ("GH_PAT", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
+        ("DEEPSEEK_SK", re.compile(r"sk-[A-Za-z0-9]{20,}")),
+        ("TG_BOT", re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b")),
         ("GEMINI_KEY", re.compile(r"(?:AIza|AQ\.Ab8)[0-9A-Za-z\-_]{20,}")),
         ("JWT", re.compile(r"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+")),
     ]

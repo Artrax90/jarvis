@@ -12,23 +12,17 @@ import uuid
 import aiohttp
 
 from .db import JarvisDB
+from .memory_ai import llm_generate_text
 from .ru_nlp import extract_hhmm
-from .scheduler import JarvisScheduler
+from .scheduler import DEFAULT_MEDIA_PLAYER, DEFAULT_SATELLITE, HA_TOKEN, HA_URL, JarvisScheduler
 from .web_api import GEMINI_PROXY, get_effective_secret
+from .yt_music import yt_music
 
 _LOGGER = logging.getLogger("jarvis_brain.features_ext")
-
-
-def _get_public_url(db: JarvisDB) -> str:
-    env_url = os.environ.get("JARVIS_PUBLIC_URL", "").strip().rstrip("/")
-    if env_url:
-        return env_url
-    host = (db.get_setting("jarvis_host", "") or "").strip()
-    if host:
-        return host if host.startswith("http") else f"http://{host.rstrip('/')}:8787"
-    return "http://127.0.0.1:8787"
+JARVIS_PUBLIC_URL = os.environ.get("JARVIS_PUBLIC_URL", "http://192.168.1.141:8787").rstrip("/")
 
 _INTERCOM_CLIPS: OrderedDict[str, bytes] = OrderedDict()
+_VOL_OVERRIDE: tuple[int, float] | None = None
 
 
 def get_intercom_clip(clip_id: str) -> bytes | None:
@@ -56,8 +50,8 @@ async def convert_and_broadcast_audio(
     while len(_INTERCOM_CLIPS) > 12:
         _INTERCOM_CLIPS.popitem(last=False)
 
-    url = f"{_get_public_url(scheduler.db)}/api/intercom/clip/{clip_id}.wav"
-    target_mp = mp_entity or scheduler.get_default_media_player()
+    url = f"{JARVIS_PUBLIC_URL}/api/intercom/clip/{clip_id}.wav"
+    target_mp = mp_entity or DEFAULT_MEDIA_PLAYER
     await scheduler._ha_post(
         "/api/services/media_player/play_media",
         {"entity_id": target_mp, "media_content_id": url, "media_content_type": "music", "announce": True},
@@ -70,42 +64,96 @@ async def broadcast_tts_text(text: str, scheduler: JarvisScheduler) -> dict:
     clean = (text or "").strip()
     if not clean:
         return {"ok": False, "error": "Пустое сообщение"}
-    await scheduler._announce_with_optional_volume(
-        scheduler.get_default_satellite(), scheduler.get_default_media_player(), message=clean
-    )
+    await scheduler._announce_with_optional_volume(DEFAULT_SATELLITE, DEFAULT_MEDIA_PLAYER, message=clean)
     return {"ok": True, "text": clean}
 
 
 async def get_now_playing(scheduler: JarvisScheduler) -> dict:
-    """Inspect HA media players and return active track metadata."""
-    def_mp = scheduler.get_default_media_player()
+    """Inspect HA media players and active YouTube Music session, returning track metadata."""
+    yt_st = yt_music.status()
     states = await scheduler._ha_get("/api/states")
-    if not isinstance(states, list):
-        return {"entity_id": def_mp, "state": "unknown", "title": "", "artist": "", "volume_pct": 70}
 
-    mass_eid = await scheduler._find_mass_player_entity(def_mp)
-    cands = [mass_eid, def_mp] if mass_eid else [def_mp]
+    def _eff_vol(raw_vol: float | None) -> int:
+        if _VOL_OVERRIDE and (time.time() - _VOL_OVERRIDE[1]) < 5.0:
+            return _VOL_OVERRIDE[0]
+        return round(float(raw_vol) * 100) if raw_vol is not None else 70
+
+    if not isinstance(states, list):
+        tr = yt_st.get("track") or {}
+        return {
+            "entity_id": yt_st.get("entity_id") or DEFAULT_MEDIA_PLAYER,
+            "state": "paused" if yt_st.get("paused") else ("playing" if yt_st.get("active") else "unknown"),
+            "title": tr.get("title", "") if yt_st.get("active") else "",
+            "artist": tr.get("artist", "") if yt_st.get("active") else "",
+            "album": "YouTube Music" if yt_st.get("active") else "",
+            "thumb": tr.get("thumb", "") if yt_st.get("active") else "",
+            "source": "youtube_music" if yt_st.get("active") else "",
+            "up_next": yt_st.get("up_next") if yt_st.get("active") else None,
+            "volume_pct": _eff_vol(None),
+        }
+
+    mass_eid = await scheduler._find_mass_player_entity(DEFAULT_MEDIA_PLAYER)
+    cands: list[str] = []
+    if yt_st.get("active") and yt_st.get("entity_id"):
+        cands.append(str(yt_st["entity_id"]))
+    if DEFAULT_MEDIA_PLAYER not in cands:
+        cands.append(DEFAULT_MEDIA_PLAYER)
+    if mass_eid and mass_eid not in cands:
+        cands.append(mass_eid)
+
     chosen = None
     for eid in cands:
         st = next((s for s in states if s.get("entity_id") == eid), None)
         if st and st.get("state") in ("playing", "paused", "buffering"):
+            if st.get("state") == "playing" and not scheduler._is_music_playback(st):
+                continue
             chosen = st
             break
     if chosen is None:
         chosen = next((s for s in states if s.get("entity_id") == cands[0]), None)
 
+    speaker_st = next((s for s in states if s.get("entity_id") == DEFAULT_MEDIA_PLAYER), None)
+    speaker_vol = ((speaker_st or {}).get("attributes") or {}).get("volume_level")
+
     if not chosen:
-        return {"entity_id": def_mp, "state": "idle", "title": "", "artist": "", "volume_pct": 70}
+        return {"entity_id": DEFAULT_MEDIA_PLAYER, "state": "idle", "title": "", "artist": "", "volume_pct": _eff_vol(speaker_vol)}
 
     attrs = chosen.get("attributes") or {}
-    vol = attrs.get("volume_level")
+    eff_state = str(chosen.get("state") or "idle")
+    if eff_state == "playing" and not scheduler._is_music_playback(chosen):
+        eff_state = "idle"
+    vol = speaker_vol if speaker_vol is not None else attrs.get("volume_level")
+    title = str(attrs.get("media_title") or "") if eff_state != "idle" else ""
+    artist = str(attrs.get("media_artist") or "") if eff_state != "idle" else ""
+    album = str(attrs.get("media_album_name") or "") if eff_state != "idle" else ""
+    thumb = ""
+    source = ""
+    up_next = None
+
+    # Keep YouTube Music metadata steady across buffering, TTS overlays, and track switches.
+    if yt_st.get("active") and yt_st.get("track"):
+        tr = yt_st["track"]
+        eff_state = "paused" if yt_st.get("paused") else "playing"
+        if not title or title.startswith("http") or "/media/yt/" in title:
+            title = tr.get("title", "")
+        if not artist:
+            artist = tr.get("artist", "")
+        if not album:
+            album = "YouTube Music"
+        thumb = tr.get("thumb", "")
+        source = "youtube_music"
+        up_next = yt_st.get("up_next")
+
     return {
-        "entity_id": chosen.get("entity_id"),
-        "state": str(chosen.get("state") or "idle"),
-        "title": str(attrs.get("media_title") or ""),
-        "artist": str(attrs.get("media_artist") or ""),
-        "album": str(attrs.get("media_album_name") or ""),
-        "volume_pct": round(float(vol) * 100) if vol is not None else 70,
+        "entity_id": yt_st.get("entity_id") if yt_st.get("active") else chosen.get("entity_id"),
+        "state": eff_state,
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "thumb": thumb,
+        "source": source,
+        "up_next": up_next,
+        "volume_pct": _eff_vol(vol),
     }
 
 
@@ -115,27 +163,48 @@ async def control_media_player(
     db: JarvisDB,
     volume_pct: int | None = None,
 ) -> dict:
-    """Control Music Assistant playback and persist track likes/dislikes."""
+    """Control playback (YouTube Music or HA/MA) and persist track likes/dislikes."""
+    global _VOL_OVERRIDE
     np = await get_now_playing(scheduler)
-    eid = np["entity_id"] or scheduler.get_default_media_player()
+    eid = np["entity_id"] or DEFAULT_MEDIA_PLAYER
 
-    if action == "toggle_play":
-        svc = "media_pause" if np["state"] == "playing" else "media_play"
+    if action in ("toggle_play", "play_pause", "pause", "resume"):
+        is_paused = yt_music.paused if yt_music.active else (np["state"] == "paused")
+        want_pause = True if action == "pause" else (False if action == "resume" else (not is_paused))
+        if yt_music.active:
+            yt_music.set_paused(want_pause)
+        svc = "media_pause" if want_pause else "media_play"
         await scheduler._ha_post(f"/api/services/media_player/{svc}", {"entity_id": eid})
-        return {"ok": True, "speech": "Поставил на паузу." if svc == "media_pause" else "Продолжаю воспроизведение."}
+        return {"ok": True, "speech": "Поставил на паузу." if want_pause else "Продолжаю воспроизведение."}
+
+    if action == "stop":
+        yt_music.stop()
+        await yt_music.sync_oled(scheduler)
+        await scheduler._ha_post("/api/services/media_player/media_stop", {"entity_id": DEFAULT_MEDIA_PLAYER})
+        if eid != DEFAULT_MEDIA_PLAYER:
+            await scheduler._ha_post("/api/services/media_player/media_stop", {"entity_id": eid})
+        return {"ok": True, "speech": "Остановил музыку."}
 
     if action == "next":
+        if yt_music.active:
+            return await yt_music.play_next(scheduler, db)
         await scheduler._ha_post("/api/services/media_player/media_next_track", {"entity_id": eid})
         return {"ok": True, "speech": "Переключил на следующий трек."}
 
     if action == "prev":
+        if yt_music.active:
+            return await yt_music.play_prev(scheduler, db)
         await scheduler._ha_post("/api/services/media_player/media_previous_track", {"entity_id": eid})
         return {"ok": True, "speech": "Вернул предыдущий трек."}
 
     if action == "volume" and volume_pct is not None:
-        v = max(0.0, min(1.0, float(volume_pct) / 100.0))
-        await scheduler._ha_post("/api/services/media_player/volume_set", {"entity_id": eid, "volume_level": round(v, 2)})
-        return {"ok": True, "speech": f"Громкость {round(volume_pct)} процентов."}
+        pct_i = max(0, min(100, round(float(volume_pct))))
+        _VOL_OVERRIDE = (pct_i, time.time())
+        v = round(pct_i / 100.0, 2)
+        await scheduler._ha_post("/api/services/media_player/volume_set", {"entity_id": DEFAULT_MEDIA_PLAYER, "volume_level": v})
+        if eid != DEFAULT_MEDIA_PLAYER:
+            await scheduler._ha_post("/api/services/media_player/volume_set", {"entity_id": eid, "volume_level": v})
+        return {"ok": True, "speech": f"Громкость {pct_i} процентов."}
 
     if action == "like":
         if not np["title"]:
@@ -147,10 +216,13 @@ async def control_media_player(
     if action == "dislike":
         if np["title"]:
             db.rate_track(np["title"], np["artist"], "dislike")
-        await scheduler._ha_post("/api/services/media_player/media_next_track", {"entity_id": eid})
+        if yt_music.active:
+            await yt_music.play_next(scheduler, db)
+        else:
+            await scheduler._ha_post("/api/services/media_player/media_next_track", {"entity_id": eid})
         return {"ok": True, "speech": "Пропускаю и больше не буду предлагать этот трек."}
 
-    if action == "play_liked":
+    if action in ("play_liked", "play_favorites"):
         liked = db.list_liked_tracks(limit=15)
         if not liked:
             return {"ok": False, "speech": "Список любимых треков пока пуст. Скажите «лайкни этот трек» во время музыки."}
@@ -158,12 +230,11 @@ async def control_media_player(
 
         pick = random.choice(liked)
         query = f"{pick['artist']} {pick['title']}".strip() if pick["artist"] else pick["title"]
-        mass_eid = await scheduler._find_mass_player_entity(scheduler.get_default_media_player()) or eid
-        await scheduler._ha_post(
-            "/api/services/music_assistant/play_media",
-            {"entity_id": mass_eid, "media_id": query, "media_type": "track"},
-        )
-        return {"ok": True, "speech": f"Включаю из любимого: {query}."}
+        res = await yt_music.play_query(query, scheduler, db, entity_id=DEFAULT_MEDIA_PLAYER)
+        if res.get("ok"):
+            res["speech"] = f"Включаю из любимого: {query}."
+            return res
+        return {"ok": False, "speech": res.get("speech") or f"Не удалось включить {query}."}
 
     return {"ok": False, "speech": "Неизвестная команда плеера."}
 
@@ -210,8 +281,6 @@ async def create_voice_routine(text: str, db: JarvisDB, scheduler: JarvisSchedul
         r"\b(выключ\w*|включ\w*|откро\w*|закро\w*|приду|уйду|перестан\w*|станет)\b", low
     ):
         api_key = get_effective_secret(db, "llm_api_key")
-        if not api_key:
-            return None
         states = await scheduler._ha_get("/api/states") or []
         ent_summary = "\n".join(
             f"{s['entity_id']} ({(s.get('attributes') or {}).get('friendly_name', '')}) = {s.get('state')}"
@@ -226,33 +295,37 @@ async def create_voice_routine(text: str, db: JarvisDB, scheduler: JarvisSchedul
             '{"title":"короткое название","entity_id":"switch.xxx","to_state":"off","after_hour":null,"before_hour":null,"action_text":"команда Джарвису на русском"}\n'
             "Ответь только JSON."
         )
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key={api_key}"
-        proxy_url = (db.get_setting("proxy_url") or GEMINI_PROXY or "").strip() or None
+        proxy_url = (db.get_setting("proxy_url") or GEMINI_PROXY or "").strip()
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10.0)) as session:
-                async with session.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, proxy=proxy_url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        txt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                        txt = re.sub(r"^```json\s*|\s*```$", "", txt, flags=re.S).strip()
-                        parsed = json.loads(txt)
-                        if parsed.get("entity_id") and parsed.get("to_state") and parsed.get("action_text"):
-                            spec = json.dumps(
-                                {
-                                    "entity_id": parsed["entity_id"],
-                                    "to_state": parsed["to_state"],
-                                    "after_hour": parsed.get("after_hour"),
-                                    "before_hour": parsed.get("before_hour"),
-                                },
-                                ensure_ascii=False,
-                            )
-                            rt = db.add_routine(parsed.get("title") or raw[:80], "state", spec, parsed["action_text"])
-                            return {
-                                "ok": True,
-                                "routine": rt,
-                                "speech": f"Правило сохранено: «{rt['title']}».",
-                            }
+            txt = await llm_generate_text(
+                prompt,
+                json_mode=True,
+                max_tokens=220,
+                temperature=0.1,
+                timeout_sec=10.0,
+                gemini_key_override=api_key or None,
+                proxy_override=proxy_url,
+            )
+            if txt:
+                txt = re.sub(r"^```json\s*|\s*```$", "", txt, flags=re.S).strip()
+                parsed = json.loads(txt)
+                if parsed.get("entity_id") and parsed.get("to_state") and parsed.get("action_text"):
+                    spec = json.dumps(
+                        {
+                            "entity_id": parsed["entity_id"],
+                            "to_state": parsed["to_state"],
+                            "after_hour": parsed.get("after_hour"),
+                            "before_hour": parsed.get("before_hour"),
+                        },
+                        ensure_ascii=False,
+                    )
+                    rt = db.add_routine(parsed.get("title") or raw[:80], "state", spec, parsed["action_text"])
+                    return {
+                        "ok": True,
+                        "routine": rt,
+                        "speech": f"Правило сохранено: «{rt['title']}».",
+                    }
         except Exception as e:
-            _LOGGER.warning("Routine Gemini parse err: %s", e)
+            _LOGGER.warning("Routine LLM parse err: %s", e)
 
     return None

@@ -198,7 +198,7 @@ export const mockUiState: JarvisUiState = {
   },
   focus: { active: false, remaining_sec: 0, label: '' },
   profile: [
-    { key_name: 'preferred_name', category: 'identity', value_text: 'Пользователь' },
+    { key_name: 'preferred_name', category: 'identity', value_text: 'Artrax' },
     { key_name: 'city', category: 'location', value_text: 'Москва' },
   ],
   memories: [
@@ -206,7 +206,7 @@ export const mockUiState: JarvisUiState = {
     { id: 2, fact: 'Свет в гостиной приглушается после 22:00.', has_vector: true },
   ],
   memories_with_vectors: 2,
-  pronunciations: { Jarvis: 'дж+арвис' },
+  pronunciations: { Artrax: 'а+ртракс', Jarvis: 'джарвис' },
   alarms: [{ id: 1, time_hhmm: '07:00', weekdays: '1,2,3,4,5', label: 'Утренний бриф', enabled: 1 }],
   all_alarms: [{ id: 1, time_hhmm: '07:00', weekdays: '1,2,3,4,5', label: 'Утренний бриф', enabled: 1 }],
   reminders: [],
