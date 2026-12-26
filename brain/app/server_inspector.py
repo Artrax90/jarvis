@@ -4,7 +4,9 @@ import asyncio
 import logging
 import re
 
+import logging
 import asyncssh
+logging.getLogger("asyncssh").setLevel(logging.WARNING)
 
 _LOGGER = logging.getLogger("jarvis_brain.server_inspector")
 

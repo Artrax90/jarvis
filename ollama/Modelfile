@@ -59,4 +59,4 @@ PARAMETER repeat_penalty 1.15
 PARAMETER temperature 0.3
 PARAMETER top_p 0.9
 PARAMETER num_ctx 2048
-PARAMETER num_predict 35
+PARAMETER num_predict 320

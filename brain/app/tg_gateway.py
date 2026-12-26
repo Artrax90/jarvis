@@ -349,8 +349,119 @@ class JarvisTelegramGateway:
             "/status": "статус сервера",
         }.get(low, t)
 
+        # Active step-by-step credential wizard (логин -> пароль -> API-ключ Да/Нет)
+        try:
+            from .assistant_ext import run_ssh_command
+            from .infra_agent import handle_cred_wizard_text
+
+            wiz_res = await handle_cred_wizard_text(t, self.db, self.scheduler, run_ssh_command)
+            if wiz_res is not None:
+                reply_txt = str(wiz_res.get("reply") or "").strip()
+                if reply_txt:
+                    await self._tg_api(session, tok, "sendMessage", {
+                        "chat_id": chat_id,
+                        "text": reply_txt,
+                        "reply_markup": self._quick_keyboard(),
+                    })
+                return
+        except Exception as e:
+            _LOGGER.warning("tg cred wizard text failed: %s", e)
+
+        # Preserve exact casing for service credentials / API keys sent via Telegram
+        try:
+            from .infra_agent import parse_save_cred_intent
+
+            cred_spec = parse_save_cred_intent(t)
+            if cred_spec:
+                self.db.upsert_infra_cred(cred_spec["service"], cred_spec["username"], cred_spec["secret"])
+                if cred_spec["username"] == "api_key":
+                    msg_ok = f"✅ Сохранил API-ключ для «{cred_spec['service']}» (регистр сохранён). Теперь напиши «попробуй ещё раз» — я подставлю его автоматически."
+                else:
+                    msg_ok = f"✅ Сохранил доступ для «{cred_spec['service']}» (логин: {cred_spec['username']}, регистр пароля сохранён). Теперь напиши «попробуй ещё раз» — я подставлю его автоматически."
+                await self._tg_api(session, tok, "sendMessage", {
+                    "chat_id": chat_id,
+                    "text": msg_ok,
+                    "reply_markup": self._quick_keyboard(),
+                })
+                return
+        except Exception as e:
+            _LOGGER.warning("tg cred intercept failed: %s", e)
+
+        # Direct clean formatting in Telegram for server status / containers / URLs / credentials (bypasses HA TTS wordification!)
+        if re.search(
+            r"\b(?:что\s+с(?:о\s+всеми)?\s+сервер\w*|температур\w*\s+(?:у\s+|на\s+)?сервер\w*|статус\s+(?:всех\s+)?сервер\w*|состояни\w*\s+(?:всех\s+)?сервер\w*|как\s+(?:там\s+)?(?:все\s+)?сервер\w*|"
+            r"сводк\w*\s+по\s+(?:всем\s+)?(?:сервер\w*|ним)|что\s+у\s+них\s+с\s+(?:нагрузк\w*|памят\w*|диск\w*|температур\w*)|покажи\s+все\s+сервер\w*|"
+            r"список\s+(?:всех\s+)?контейнер\w*|все\s+контейнер\w*|какие\s+контейнер\w*|покажи\s+(?:все\s+)?контейнер\w*|что\s+(?:установлено|запущено|крутится)\s+в\s+докер\w*|что\s+за\s+контейнер\w*|"
+            r"на\s+каком\s+(?:адресе|порту|хосте|сервере)|какой\s+(?:у\s+нас\s+|локальный\s+)?(?:адрес|url|порт|линк)|"
+            r"(?:логин|пароль|доступ\w*)\s+(?:от|для|к|в|на|у))\b",
+            mapped.lower().replace("ё", "е"),
+        ):
+            try:
+                from .assistant_ext import handle_fast_local_intent
+
+                fast_res = await handle_fast_local_intent(
+                    mapped,
+                    mapped.lower(),
+                    self.db,
+                    self.scheduler,
+                    sp_name="Сергей",
+                    sp_role="owner",
+                    conversation_id=f"tg_jarvis_{chat_id}",
+                )
+                if fast_res and fast_res.get("route") in (
+                    "server_health_all",
+                    "server_health_ha",
+                    "server_health_prom",
+                    "server_health_ssh",
+                    "server_health_unreachable",
+                    "docker_containers_list",
+                    "infra_service_url_lookup",
+                    "infra_cred_lookup",
+                ):
+                    tg_msg = str(fast_res.get("tg_text") or fast_res.get("speech") or "").strip()
+                    if tg_msg:
+                        try:
+                            self.db.add_turn("user", mapped[:400])
+                            self.db.add_turn("model", tg_msg[:600])
+                        except Exception:
+                            pass
+                        await self._tg_api(session, tok, "sendMessage", {
+                            "chat_id": chat_id,
+                            "text": tg_msg,
+                            "reply_markup": self._quick_keyboard(),
+                        })
+                        return
+            except Exception as e:
+                _LOGGER.warning("tg pretty fast intent failed: %s", e)
+
+        # Direct Telegram routing to DeepSeek tool-calling DevOps agent (bypasses HA TTS wordification for ANY infra question!)
+        try:
+            from .assistant_ext import run_ssh_command
+            from .devops_agent import run_devops_agent, should_route_to_devops
+
+            if should_route_to_devops(mapped.lower(), self.db):
+                await self._tg_api(session, tok, "sendChatAction", {"chat_id": chat_id, "action": "typing"})
+                dv_res = await run_devops_agent(mapped, self.db, self.scheduler, run_ssh_command, from_tg=True)
+                if dv_res is not None:
+                    tg_msg = str(dv_res.get("tg_text") or dv_res.get("speech") or "").strip()
+                    if tg_msg:
+                        try:
+                            self.db.add_turn("user", mapped[:400])
+                            self.db.add_turn("model", tg_msg[:600])
+                        except Exception:
+                            pass
+                        await self._tg_api(session, tok, "sendMessage", {
+                            "chat_id": chat_id,
+                            "text": tg_msg[:3900],
+                            "reply_markup": self._quick_keyboard(),
+                        })
+                        return
+        except Exception as e:
+            _LOGGER.warning("tg devops_agent failed: %s", e)
+
         await self._tg_api(session, tok, "sendChatAction", {"chat_id": chat_id, "action": "typing"})
         reply = await _ask_ha_jarvis(mapped, f"tg_jarvis_{chat_id}")
+        reply = re.sub(r"\[(?:warm|dry|soft|urgent|curious|cheerful)\]\s*", "", reply or "", flags=re.IGNORECASE).strip()
         await self._tg_api(session, tok, "sendMessage", {
             "chat_id": chat_id,
             "text": reply,
@@ -376,6 +487,28 @@ class JarvisTelegramGateway:
                 await self._tg_api(session, tok, "sendMessage", {"chat_id": chat_id, "text": "Ошибка загрузки фото."})
                 return
             img_bytes = await resp.read()
+
+        face_match = re.search(
+            r"(?:запомни|добавь|сохрани|запиши|обучи)\s+лиц[оа]?\s+[:\-]?\s*(.+)$"
+            r"|(?:это|новое)\s+лицо\s+[:\-]?\s*(.+)$"
+            r"|^лицо\s+[:\-]?\s*(.+)$",
+            caption,
+            re.IGNORECASE,
+        )
+        if face_match:
+            raw_name = next((g for g in face_match.groups() if g), "").strip(" .!?,\"'«»")
+            vb = getattr(self.scheduler, "vision_bridge", None)
+            if not vb:
+                await self._tg_api(session, tok, "sendMessage", {"chat_id": chat_id, "text": "Модуль распознавания лиц (Frigate) не подключён."})
+                return
+            res = await vb.register_face(raw_name, img_bytes)
+            prefix = "✅ " if res.get("ok") else "❌ "
+            await self._tg_api(session, tok, "sendMessage", {
+                "chat_id": chat_id,
+                "text": prefix + str(res.get("message") or "Готово."),
+                "reply_markup": self._quick_keyboard(),
+            })
+            return
 
         if not GEMINI_API_KEY:
             await self._tg_api(session, tok, "sendMessage", {"chat_id": chat_id, "text": "Ключ Gemini API не настроен для анализа фото."})
@@ -488,6 +621,34 @@ class JarvisTelegramGateway:
             "j:toggle_night": "/night",
             "j:toggle_dnd": "/dnd",
         }
+        if data.startswith("j:cwiz:"):
+            has_key = data == "j:cwiz:yes"
+            from .assistant_ext import run_ssh_command
+            from .infra_agent import handle_cred_wizard_callback
+
+            wiz_res = await handle_cred_wizard_callback(has_key, self.db, self.scheduler, run_ssh_command)
+            reply_txt = str(wiz_res.get("reply") or "").strip()
+            if reply_txt:
+                await self._tg_api(session, tok, "sendMessage", {
+                    "chat_id": cid,
+                    "text": reply_txt,
+                    "reply_markup": self._quick_keyboard(),
+                })
+            return
+        if data.startswith("j:cfm:"):
+            parts = data.split(":", 3)
+            if len(parts) == 4:
+                approved = parts[2] == "yes"
+                token = parts[3].strip()
+                from .assistant_ext import execute_confirmed_action
+
+                res_txt = await execute_confirmed_action(token, approved, self.db, self.scheduler)
+                await self._tg_api(session, tok, "sendMessage", {
+                    "chat_id": cid,
+                    "text": res_txt,
+                    "reply_markup": self._quick_keyboard(),
+                })
+            return
         if data.startswith("j:srv:"):
             sid = data.split("j:srv:", 1)[1].strip()
             srv = self.db.get_managed_server_with_secret(sid)
@@ -502,6 +663,38 @@ class JarvisTelegramGateway:
                     "text": res["detailed_report"],
                     "reply_markup": self._quick_keyboard(),
                 })
+            return
+        if data == "j:cam_say":
+            await broadcast_tts_text("Кто там? Пожалуйста, представьтесь.", self.scheduler)
+            await self._tg_api(session, tok, "sendMessage", {
+                "chat_id": cid,
+                "text": "🔊 Озвучил на колонке: «Кто там? Пожалуйста, представьтесь.»",
+            })
+            return
+        if data == "j:cam_wled":
+            await self.scheduler.pulse_wled_alert(rgb=(255, 40, 0), flashes=4)
+            await self._tg_api(session, tok, "sendMessage", {
+                "chat_id": cid,
+                "text": "🚨 Запустил тревожный импульс WLED.",
+            })
+            return
+        if data == "j:cam_lights_off":
+            await self._tg_api(session, tok, "sendChatAction", {"chat_id": cid, "action": "typing"})
+            reply = await _ask_ha_jarvis("выключи весь свет и телевизор", f"tg_jarvis_{cid}")
+            await self._tg_api(session, tok, "sendMessage", {
+                "chat_id": cid,
+                "text": f"💡 {reply}",
+                "reply_markup": self._quick_keyboard(),
+            })
+            return
+        if data == "j:cam_snap":
+            vb = getattr(self.scheduler, "vision_bridge", None)
+            if vb:
+                res = await vb.send_snapshot_to_telegram(describe=False)
+                if not res.get("ok"):
+                    await self._tg_api(session, tok, "sendMessage", {"chat_id": cid, "text": res.get("speech", "Не удалось сделать снимок.")})
+            else:
+                await self._tg_api(session, tok, "sendMessage", {"chat_id": cid, "text": "Модуль камеры не подключён."})
             return
         if data in cmd_map:
             await self._handle_text(session, tok, cid, cmd_map[data])

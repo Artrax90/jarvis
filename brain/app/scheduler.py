@@ -47,6 +47,8 @@ class JarvisScheduler:
         self._alarm_dismissed = asyncio.Event()
         self.is_alarm_ringing = False
         self._alarm_media_entity: str | None = None
+        self._alarm_speaker_entity: str | None = None
+        self._esp_alarm_svc: str = ""
         self._task: asyncio.Task | None = None
         self._ring_task: asyncio.Task | None = None
         self._last_quiet_state: bool | None = None
@@ -69,9 +71,12 @@ class JarvisScheduler:
         self._music_stopped_since: float = 0.0
         self._wake_number_eid: str = "number.dzharvis_kolonka_test_porog_dzharvisa"
         self._mass_mp_eid: str = ""
-        self.current_wake_cutoff: int = 86
+        self.current_wake_cutoff: int = 92
         self.is_music_playing: bool = False
         self.latest_noise_db: float | None = None
+        self._last_tts_mood: tuple[bool, bool] | None = None
+        self._prerendered_rem_ids: set[int] = set()
+        self._last_prerender_ts: float = 0.0
 
     def is_night_active(self, now: datetime | None = None) -> bool:
         now = now or datetime.now()
@@ -122,7 +127,18 @@ class JarvisScheduler:
         return self.is_night_active(now) or self.is_cinema_active()
 
     def is_cinema_active(self) -> bool:
-        return self.db.get_setting("cinema_mode", "0") == "1"
+        if self.db.get_setting("cinema_mode", "0") != "1":
+            return False
+        raw_until = self.db.get_setting("cinema_mode_until_ts", "0")
+        try:
+            until_ts = float(raw_until or 0)
+        except ValueError:
+            until_ts = 0.0
+        if until_ts > 0 and time.time() >= until_ts:
+            self.db.set_setting("cinema_mode", "0")
+            self.db.set_setting("cinema_mode_until_ts", "0")
+            return False
+        return True
 
     def start(self) -> None:
         if self._task is None:
@@ -140,15 +156,38 @@ class JarvisScheduler:
         self._alarm_dismissed.set()
         if self._ring_task and not self._ring_task.done():
             self._ring_task.cancel()
-        if self._alarm_media_entity:
-            mp = self._alarm_media_entity
-            self._alarm_media_entity = None
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._stop_alarm_media(mp))
-            except RuntimeError:
-                pass
+        media_eid = self._alarm_media_entity
+        self._alarm_media_entity = None
+        spk_eid = self._alarm_speaker_entity
+        self._alarm_speaker_entity = None
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._set_esp_alarm_flag(False))
+            if media_eid:
+                loop.create_task(self._stop_alarm_media(media_eid))
+            elif spk_eid:
+                loop.create_task(self._ha_post("/api/services/media_player/media_stop", {"entity_id": spk_eid}))
+        except RuntimeError:
+            pass
         return was_ringing
+
+    async def _set_esp_alarm_flag(self, active: bool) -> None:
+        svc = self._esp_alarm_svc
+        if not svc:
+            svcs = await self._ha_get("/api/services")
+            if isinstance(svcs, list):
+                for item in svcs:
+                    if isinstance(item, dict) and item.get("domain") == "esphome":
+                        for name in (item.get("services") or {}).keys():
+                            if name.endswith("_set_alarm_ringing"):
+                                svc = name
+                                self._esp_alarm_svc = name
+                                break
+                        if svc:
+                            break
+        if not svc:
+            svc = "esp32_s3_jarvis_test_set_alarm_ringing"
+        await self._ha_post(f"/api/services/esphome/{svc}", {"active": bool(active)})
 
     async def _stop_alarm_media(self, mp_eid: str) -> None:
         await self._ha_post("/api/services/media_player/media_stop", {"entity_id": mp_eid})
@@ -192,6 +231,7 @@ class JarvisScheduler:
         photo_bytes: bytes,
         caption: str = "",
         filename: str = "jarvis_image.jpg",
+        reply_markup: dict | None = None,
     ) -> tuple[bool, str]:
         """Send an image buffer to the configured Telegram chat via sendPhoto."""
         tok, cid = self.get_telegram_credentials()
@@ -202,6 +242,8 @@ class JarvisScheduler:
         form.add_field("chat_id", cid)
         if caption:
             form.add_field("caption", caption[:1024])
+        if reply_markup:
+            form.add_field("reply_markup", json.dumps(reply_markup, ensure_ascii=False))
         form.add_field("photo", photo_bytes, filename=filename, content_type="image/jpeg")
         timeout = aiohttp.ClientTimeout(total=20)
         try:
@@ -214,6 +256,35 @@ class JarvisScheduler:
                     return False, f"http_{resp.status}"
         except Exception as e:
             _LOGGER.warning("Telegram sendPhoto error: %s", e)
+            return False, "network_error"
+
+    async def send_telegram_video(
+        self,
+        video_bytes: bytes,
+        caption: str = "",
+        filename: str = "frigate_clip.mp4",
+    ) -> tuple[bool, str]:
+        """Send an MP4 clip buffer to the configured Telegram chat via sendVideo."""
+        tok, cid = self.get_telegram_credentials()
+        if not (tok and cid):
+            return False, "telegram_not_configured"
+        url = f"https://api.telegram.org/bot{tok}/sendVideo"
+        form = aiohttp.FormData()
+        form.add_field("chat_id", cid)
+        if caption:
+            form.add_field("caption", caption[:1024])
+        form.add_field("video", video_bytes, filename=filename, content_type="video/mp4")
+        timeout = aiohttp.ClientTimeout(total=30)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, data=form) as resp:
+                    if resp.status < 300:
+                        return True, "sent"
+                    body = await resp.text()
+                    _LOGGER.warning("Telegram sendVideo failed %s: %s", resp.status, body[:200])
+                    return False, f"http_{resp.status}"
+        except Exception as e:
+            _LOGGER.warning("Telegram sendVideo error: %s", e)
             return False, "network_error"
 
     async def _ha_post(self, path: str, payload: dict) -> dict | list | None:
@@ -241,6 +312,72 @@ class JarvisScheduler:
         except Exception as e:
             _LOGGER.warning("HA GET %s failed: %s", path, e)
         return None
+
+    async def execute_routine(self, rt: dict) -> dict:
+        """Execute a single-step or multi-step voice routine (HA service calls + Jarvis commands)."""
+        steps = list(rt.get("steps") or [])
+        if not steps:
+            try:
+                raw_steps = json.loads(rt.get("steps_json") or "[]")
+                if isinstance(raw_steps, list):
+                    steps = raw_steps
+            except Exception:
+                steps = []
+        if not steps and (rt.get("action_text") or "").strip():
+            steps = [{"kind": "command", "text": str(rt["action_text"]).strip(), "label": str(rt["action_text"]).strip()}]
+
+        done_labels: list[str] = []
+        failed_labels: list[str] = []
+        conv_base = f"jarvis_routine_{rt.get('id', 0)}"
+
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            kind = str(step.get("kind") or "command").strip().lower()
+            label = str(step.get("label") or step.get("text") or f"шаг {idx + 1}").strip()
+
+            if kind == "delay":
+                try:
+                    sec = max(0.2, min(30.0, float(step.get("seconds") or 1.0)))
+                except (TypeError, ValueError):
+                    sec = 1.0
+                await asyncio.sleep(sec)
+                continue
+
+            if kind == "ha_service":
+                dom = re.sub(r"[^a-z0-9_]", "", str(step.get("domain") or "").lower())
+                svc = re.sub(r"[^a-z0-9_]", "", str(step.get("service") or "").lower())
+                data = step.get("data") if isinstance(step.get("data"), dict) else {}
+                if dom and svc:
+                    res = await self._ha_post(f"/api/services/{dom}/{svc}", data)
+                    if res is not None:
+                        done_labels.append(label)
+                    else:
+                        failed_labels.append(label)
+                        # Fallback to command text if HA service call rejected
+                        if step.get("fallback_text"):
+                            await self.call_ha_conversation(str(step["fallback_text"]), f"{conv_base}_{idx}")
+                    continue
+
+            cmd_txt = str(step.get("text") or "").strip()
+            if cmd_txt:
+                sp = await self.call_ha_conversation(cmd_txt, f"{conv_base}_{idx}")
+                if sp and "не удалось связаться" not in sp.lower() and "не удалось выполнить команду" not in sp.lower():
+                    done_labels.append(label)
+                else:
+                    failed_labels.append(label)
+
+        title = str(rt.get("title") or "Сценарий").strip()
+        if done_labels and not failed_labels:
+            speech = f"Сценарий «{title}» выполнен, сэр: {', '.join(done_labels[:4])}."
+        elif done_labels:
+            speech = f"Сценарий «{title}» выполнен частично ({len(done_labels)} из {len(done_labels) + len(failed_labels)}): {', '.join(done_labels[:3])}."
+        elif failed_labels:
+            speech = f"Не удалось выполнить шаги сценария «{title}»: {', '.join(failed_labels[:3])}."
+        else:
+            speech = f"Сценарий «{title}» пуст."
+        _LOGGER.info("Executed routine #%s (%s): done=%s failed=%s", rt.get("id"), title, done_labels, failed_labels)
+        return {"ok": not failed_labels, "done": done_labels, "failed": failed_labels, "speech": speech}
 
     async def call_ha_conversation(self, text: str, conv_id: str = "jarvis_routine") -> str:
         """Run a text instruction through Home Assistant conversation.dzharvis."""
@@ -362,6 +499,50 @@ class JarvisScheduler:
         res = await self._ha_post(f"/api/services/switch/{svc}", {"entity_id": QUIET_WAKE_SWITCH})
         if res is not None:
             self._last_quiet_state = active
+
+    async def sync_tts_mood(self, night_active: bool, cinema_active: bool, force: bool = False) -> None:
+        state_pair = (bool(night_active), bool(cinema_active))
+        if not force and self._last_tts_mood == state_pair:
+            return
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.0)) as sess:
+                async with sess.post(
+                    "http://127.0.0.1:10202/mood",
+                    json={"night_mode": state_pair[0], "cinema_mode": state_pair[1]},
+                ) as resp:
+                    if resp.status < 300:
+                        self._last_tts_mood = state_pair
+        except Exception:
+            pass
+
+    async def prerender_f5_phrase(self, text: str) -> None:
+        """Ask local TTS gateway to background-render a phrase using F5-TTS Baranov."""
+        clean = (text or "").strip()
+        if not clean or len(clean) > 500:
+            return
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.5)) as sess:
+                await sess.post("http://127.0.0.1:10202/prerender", json={"text": clean})
+        except Exception:
+            pass
+
+    async def _tick_f5_prerender(self, now_ts: float) -> None:
+        if (now_ts - self._last_prerender_ts) < 20.0:
+            return
+        self._last_prerender_ts = now_ts
+        try:
+            pending = self.db.list_reminders(only_pending=True)
+        except Exception:
+            return
+        for rem in pending:
+            rid = int(rem["id"])
+            if rid in self._prerendered_rem_ids:
+                continue
+            delta = float(rem["trigger_at"]) - now_ts
+            if 10.0 <= delta <= 180.0:
+                self._prerendered_rem_ids.add(rid)
+                asyncio.create_task(self.prerender_f5_phrase(f"Напоминание, сэр: {rem['text']}."))
+                break
 
     async def _tick_sleep_timer(self, now_ts: float) -> None:
         st = self.db.get_active_sleep_timer()
@@ -714,7 +895,7 @@ class JarvisScheduler:
                             ok_hr = hr < int(bh)
                         if ok_hr:
                             _LOGGER.info("Executing state routine #%s: %s", rt["id"], rt["action_text"])
-                            asyncio.create_task(self.call_ha_conversation(rt["action_text"], f"routine_{rt['id']}"))
+                            asyncio.create_task(self.execute_routine(rt))
             self._last_entity_states = cur_map
 
         # 4. Habit evening watch reminders
@@ -747,11 +928,41 @@ class JarvisScheduler:
                 self.db.set_setting("last_memory_consolidation_date", today_str)
                 asyncio.create_task(consolidate_memories(self.db))
 
+        # 6. Nightly safe SQLite backup (around 03:50 AM, keep last 14 snapshots)
+        if now.hour == 3 and 48 <= now.minute <= 59:
+            if self.db.get_setting("last_db_backup_date", "") != today_str:
+                self.db.set_setting("last_db_backup_date", today_str)
+                try:
+                    info = await asyncio.to_thread(self.db.create_backup)
+                    _LOGGER.info("Daily DB backup created: %s (%d bytes)", info["filename"], info["size_bytes"])
+                except Exception as ex:
+                    _LOGGER.warning("Daily DB backup failed: %s", ex)
+
+        # 7. Universal background watchers (url / disk / price / rss) every 5 minutes
+        if now.minute % 5 == 0:
+            w_slot = now.strftime("%Y-%m-%d %H:%M")
+            if self.db.get_setting("last_watchers_tick_slot", "") != w_slot:
+                self.db.set_setting("last_watchers_tick_slot", w_slot)
+                try:
+                    from .assistant_ext import run_watchers_tick
+
+                    asyncio.create_task(
+                        run_watchers_tick(
+                            self.db,
+                            self,
+                            tg_send_fn=lambda msg: self.send_telegram_alert(msg),
+                        )
+                    )
+                except Exception as ex:
+                    _LOGGER.debug("Watchers tick failed: %s", ex)
+
     async def _ring_alarm_loop(self, alarm: dict) -> None:
         self.is_alarm_ringing = True
         self._alarm_dismissed.clear()
         sat = alarm.get("satellite_entity") or DEFAULT_SATELLITE
         mp = alarm.get("media_player_entity") or DEFAULT_MEDIA_PLAYER
+        self._alarm_speaker_entity = mp
+        asyncio.create_task(self._set_esp_alarm_flag(True))
         media_q = (alarm.get("media_query") or "").strip()
         media_t = (alarm.get("media_type") or "").strip()
 
@@ -761,7 +972,7 @@ class JarvisScheduler:
                 self._alarm_media_entity = mass_eid
                 await self._ha_post(
                     "/api/services/media_player/volume_set",
-                    {"entity_id": mp, "volume_level": 0.12},
+                    {"entity_id": mp, "volume_level": 0.14},
                 )
                 payload: dict = {"entity_id": mass_eid, "media_id": media_q}
                 if media_t in ("radio", "podcast"):
@@ -769,52 +980,111 @@ class JarvisScheduler:
                 res = await self._ha_post("/api/services/music_assistant/play_media", payload)
                 if res is not None:
                     try:
-                        # Gradual fade-in from 0.12 -> 0.45 over ~90 seconds
-                        for step_vol in (0.16, 0.21, 0.27, 0.33, 0.39, 0.45):
+                        # Gradual fade-in from 0.14 -> 0.85 and hold up to ~4 minutes until dismissed
+                        media_vols = (0.18, 0.25, 0.34, 0.45, 0.58, 0.70, 0.80, 0.85)
+                        for idx in range(16):
                             try:
                                 await asyncio.wait_for(self._alarm_dismissed.wait(), timeout=15.0)
                                 break
                             except asyncio.TimeoutError:
+                                step_vol = media_vols[min(idx, len(media_vols) - 1)]
                                 await self._ha_post(
                                     "/api/services/media_player/volume_set",
                                     {"entity_id": mp, "volume_level": step_vol},
                                 )
+                                if idx == 4:
+                                    asyncio.create_task(self.pulse_wled_alert((255, 160, 30), flashes=3))
+                                if idx == 5:
+                                    asyncio.create_task(
+                                        self.send_telegram(
+                                            f"⏰ Будильник на {alarm['time_hhmm']} ({media_q}) играет уже минуту — скажите «Стоп», чтобы выключить."
+                                        )
+                                    )
                     except asyncio.CancelledError:
                         pass
                     finally:
                         self.is_alarm_ringing = False
+                        self._alarm_speaker_entity = None
+                        asyncio.create_task(self._set_esp_alarm_flag(False))
                     return
                 self._alarm_media_entity = None
 
         lbl = f" ({alarm['label']})" if alarm.get("label") else ""
         msg = f"Доброе утро, сэр. Сработал будильник на {alarm['time_hhmm']}{lbl}."
+        wake_msg = f"Сэр, пора вставать. Будильник на {alarm['time_hhmm']}{lbl}. Скажите «Стоп», чтобы отключить."
+
+        prev_vol: float | None = None
+        if mp:
+            st = await self._ha_get(f"/api/states/{mp}")
+            if st and st.get("attributes", {}).get("volume_level") is not None:
+                prev_vol = float(st["attributes"]["volume_level"])
 
         try:
-            # Gradual fade-in from 0.22 -> 0.68 across cycles
-            step_vols = (0.22, 0.36, 0.52, 0.68)
-            for cycle in range(4):
+            # Persistent escalating ring (~3.5-4.5 min across 36 cycles) until user dismisses
+            step_vols = (0.25, 0.35, 0.45, 0.58, 0.70, 0.80, 0.88)
+            last_set_vol: float | None = None
+            max_cycles = 36
+            for cycle in range(max_cycles):
                 if self._alarm_dismissed.is_set():
                     break
-                cur_v = step_vols[min(cycle, len(step_vols) - 1)]
-                await self._announce_with_optional_volume(
-                    sat,
-                    mp,
-                    media_id=f"{HA_URL}/local/alarm_chime.wav",
-                    temp_volume=cur_v,
+                cur_v = step_vols[min(cycle // 2, len(step_vols) - 1)]
+                if mp and cur_v != last_set_vol:
+                    await self._ha_post(
+                        "/api/services/media_player/volume_set",
+                        {"entity_id": mp, "volume_level": cur_v},
+                    )
+                    last_set_vol = cur_v
+                    await asyncio.sleep(0.15)
+
+                if cycle >= 3 and cycle % 4 == 3:
+                    asyncio.create_task(self.pulse_wled_alert((255, 160, 30), flashes=3))
+
+                if cycle == 10:
+                    asyncio.create_task(
+                        self.send_telegram(
+                            f"⏰ Будильник на {alarm['time_hhmm']}{lbl} звонит уже около минуты — скажите «Стоп», чтобы выключить."
+                        )
+                    )
+
+                await self._ha_post(
+                    "/api/services/assist_satellite/announce",
+                    {"entity_id": sat, "media_id": f"{HA_URL}/local/alarm_chime.wav"},
                 )
                 if self._alarm_dismissed.is_set():
                     break
-                if cycle in (0, 2):
-                    await self._announce_with_optional_volume(sat, mp, message=msg, temp_volume=cur_v)
+
+                if cycle % 4 == 0:
+                    spoken = msg if cycle == 0 else wake_msg
+                    await self._ha_post(
+                        "/api/services/assist_satellite/announce",
+                        {"entity_id": sat, "message": spoken},
+                    )
+                    if self._alarm_dismissed.is_set():
+                        break
+
                 try:
-                    await asyncio.wait_for(self._alarm_dismissed.wait(), timeout=3.5)
+                    await asyncio.wait_for(self._alarm_dismissed.wait(), timeout=2.2)
                     break
                 except asyncio.TimeoutError:
                     continue
+
+            if not self._alarm_dismissed.is_set():
+                asyncio.create_task(
+                    self.send_telegram(
+                        f"⏰ Будильник на {alarm['time_hhmm']}{lbl} завершил {max_cycles} циклов звонка без отключения."
+                    )
+                )
         except asyncio.CancelledError:
             pass
         finally:
             self.is_alarm_ringing = False
+            self._alarm_speaker_entity = None
+            asyncio.create_task(self._set_esp_alarm_flag(False))
+            if prev_vol is not None and mp:
+                await self._ha_post(
+                    "/api/services/media_player/volume_set",
+                    {"entity_id": mp, "volume_level": prev_vol},
+                )
 
     @staticmethod
     def _is_music_playback(st: dict | None) -> bool:
@@ -863,18 +1133,18 @@ class JarvisScheduler:
             return
         mp_states = [res_list[0], *(res_list[3:] if len(res_list) > 3 else [])]
         tv_st = res_list[1]
-        playing = any(self._is_music_playback(st) for st in mp_states)
+        playing = bool((yt_music.active and not yt_music.paused) or any(self._is_music_playback(st) for st in mp_states))
         tv_on = isinstance(tv_st, dict) and tv_st.get("state") == "on"
         cinema_on = self.is_cinema_active()
         self.is_music_playing = playing
         if not force and self.db.get_setting("adaptive_wake_enabled", "1") != "1":
             return
         try:
-            base_cut = max(50, min(95, int(float(self.db.get_setting("wake_base_cutoff", "86") or 86))))
-            music_cut = max(50, min(90, int(float(self.db.get_setting("wake_music_cutoff", "80") or 80))))
-            cinema_cut = max(85, min(95, int(float(self.db.get_setting("wake_cinema_cutoff", "91") or 91))))
+            base_cut = max(55, min(98, int(float(self.db.get_setting("wake_base_cutoff", "92") or 92))))
+            music_cut = max(55, min(95, int(float(self.db.get_setting("wake_music_cutoff", "86") or 86))))
+            cinema_cut = max(90, min(98, int(float(self.db.get_setting("wake_cinema_cutoff", "96") or 96))))
         except ValueError:
-            base_cut, music_cut, cinema_cut = 86, 80, 91
+            base_cut, music_cut, cinema_cut = 92, 86, 96
 
         target: int | None = None
         if cinema_on or tv_on:
@@ -887,7 +1157,7 @@ class JarvisScheduler:
             if self._music_stopped_since == 0.0:
                 self._music_stopped_since = now_ts
             if force or (now_ts - self._music_stopped_since) >= 6.0:
-                target = base_cut
+                target = max(base_cut, 95) if self.is_night_active() else base_cut
 
         if target is not None and (force or self._last_adaptive_cutoff != target):
             res = await self._ha_post(
@@ -954,10 +1224,35 @@ class JarvisScheduler:
         label = (self.db.get_setting("focus_label", "") or "").strip()
         sat = self.db.get_setting("focus_sat", DEFAULT_SATELLITE) or DEFAULT_SATELLITE
         mp = self.db.get_setting("focus_mp", DEFAULT_MEDIA_PLAYER) or DEFAULT_MEDIA_PLAYER
+        pomo_phase = (self.db.get_setting("focus_pomodoro", "") or "").strip()
+
+        if pomo_phase == "work":
+            self.db.set_setting("focus_pomodoro", "break")
+            self.db.set_setting("focus_until_ts", str(now_ts + 300))
+            msg = "Помодоро завершён, сэр. Время пятиминутного перерыва."
+            asyncio.create_task(self.pulse_wled_alert(rgb=(40, 220, 80), flashes=2))
+            asyncio.create_task(self.push_oled_toast("ПЕРЕРЫВ 5М", 4500))
+            asyncio.create_task(
+                self.prerender_f5_phrase(
+                    "Пятиминутный перерыв окончен. Если готовы к следующему циклу — скажите «запусти помодоро»."
+                )
+            )
+            if not self.is_night_active(now) and not self.is_cinema_active():
+                await self._announce_with_optional_volume(sat, mp, message=msg)
+            else:
+                await self.send_telegram(msg)
+            return
+
         self.db.set_setting("focus_until_ts", "0")
         self.db.set_setting("focus_label", "")
-        lbl_part = f" («{label}»)" if label else ""
-        msg = f"Время фокуса вышло{lbl_part}. Можно сделать небольшой перерыв."
+        self.db.set_setting("focus_pomodoro", "")
+        if pomo_phase == "break":
+            msg = "Пятиминутный перерыв окончен. Если готовы к следующему циклу — скажите «запусти помодоро»."
+            asyncio.create_task(self.pulse_wled_alert(rgb=(60, 150, 255), flashes=2))
+            asyncio.create_task(self.push_oled_toast("РАБОТА!", 4000))
+        else:
+            lbl_part = f" («{label}»)" if label else ""
+            msg = f"Время фокуса вышло{lbl_part}. Можно сделать небольшой перерыв."
         missed = self.db.list_deferred_notifications(only_undelivered=True)
         if missed:
             self.db.mark_deferred_delivered([x["id"] for x in missed])
@@ -1015,7 +1310,7 @@ class JarvisScheduler:
                         continue
                     self.db.mark_routine_fired(rt["id"], fired_key)
                     _LOGGER.info("Executing cron routine #%s: %s", rt["id"], rt["action_text"])
-                    asyncio.create_task(self.call_ha_conversation(rt["action_text"], f"routine_{rt['id']}"))
+                    asyncio.create_task(self.execute_routine(rt))
 
                 # 3. Sleep timer fade & stop + Focus timer + Acoustic Guard + Quiet Wake Sync + Butler poll (20s)
                 now_ts = time.time()
@@ -1024,7 +1319,10 @@ class JarvisScheduler:
                 await self._tick_guard(now_ts)
                 await self._tick_adaptive_wake(now_ts)
                 await yt_music.tick_auto_advance(self, self.db)
-                await self.sync_quiet_wake(self.is_night_active(now))
+                night_now = self.is_night_active(now)
+                await self.sync_quiet_wake(night_now)
+                await self.sync_tts_mood(night_now, self.is_cinema_active())
+                await self._tick_f5_prerender(now_ts)
                 if (now_ts - self._last_butler_ts) >= 20.0:
                     self._last_butler_ts = now_ts
                     asyncio.create_task(self._tick_butler(now, now_ts))

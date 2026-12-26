@@ -34,12 +34,20 @@ LATIN_CYR_LOOKALIKES = {
 }
 
 def fix_mixed_cyrillic(text: str) -> str:
-    """Fix common Latin characters accidentally mixed into Cyrillic words (e.g. Sвет -> Свет)."""
-    def _rep(m):
+    """Fix common Latin characters accidentally mixed into Cyrillic words (e.g. Sвет -> Свет, разгарe -> разгаре)."""
+    def _rep_lead(m):
         ch = m.group(1)
         rest = m.group(2)
         return LATIN_CYR_LOOKALIKES.get(ch, ch) + rest
-    return re.sub(r'\b([ABCEHKMOPTXSabceopxs])([а-яА-ЯёЁ]+)\b', _rep, text)
+
+    def _rep_word(m):
+        w = m.group(0)
+        if re.search(r"[а-яА-ЯёЁ]", w) and re.search(r"[A-Za-z]", w):
+            return "".join(LATIN_CYR_LOOKALIKES.get(c, c) for c in w)
+        return w
+
+    out = re.sub(r'\b([ABCEHKMOPTXSabceopxs])([а-яА-ЯёЁ]+)\b', _rep_lead, text)
+    return re.sub(r'\b[а-яА-ЯёЁA-Za-z]+\b', _rep_word, out)
 
 def num_to_words(n: int, gender: str = "m", acc_fem: bool = False) -> str:
     """Convert 0..999 integer to Russian words with optional feminine/accusative unit agreement."""
@@ -111,11 +119,17 @@ def clean_tts_speech(sp: str, user_query: str = "") -> str:
     if not sp:
         return sp
 
-    # Preserve intentional final punctuation (? / !) so TTS uses natural intonation
+    # Preserve intentional final punctuation (? / ! / ...) so TTS uses natural intonation
     sp_raw_strip = sp.strip()
     end_punct = "?" if sp_raw_strip.endswith("?") else ("!" if sp_raw_strip.endswith("!") else ".")
 
-    # 1. Clean raw intent function call patterns, CJK glitches & markdown artifacts
+    # 1. Clean raw intent function call patterns, prosody tags, CJK glitches & markdown artifacts
+    _saved_mood_tags = []
+    def _keep_mood(mm):
+        idx = len(_saved_mood_tags)
+        _saved_mood_tags.append(f'[{mm.group(1).lower()}]')
+        return f' XMOODTAG{chr(65+idx)}X '
+    sp = re.sub(r'\[(warm|dry|soft|urgent|curious|cheerful)\]\s*', _keep_mood, sp, flags=re.IGNORECASE)
     sp = re.sub(r'intent__\w+\s*\(?', ' ', sp, flags=re.IGNORECASE)
     sp = re.sub(r'[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+', ' ', sp)
     sp = re.sub(r'[\(\)\[\]\{\}\<\>·•*~_`#]+', ' ', sp)
@@ -434,4 +448,7 @@ def clean_tts_speech(sp: str, user_query: str = "") -> str:
     # Strip any literal pluses so Piper TTS never pronounces the word "плюс"
     sp = re.sub(r'\+', '', sp)
 
+    for _mi, _mt in enumerate(_saved_mood_tags):
+        sp = re.sub(rf'\s*XMOODTAG{chr(65+_mi)}X\s*', f' {_mt} ', sp)
+    sp = re.sub(r'\s+', ' ', sp).strip()
     return sp

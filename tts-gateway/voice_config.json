@@ -4,7 +4,7 @@
   "base_model": "Misha24-10/F5-TTS_RUSSIAN",
   "vocoder": "charactr/vocos-mel-24khz",
   "reference_audio": "baranov_jarvis_reference.wav",
-  "reference_text": "Я перезагрузился, сэр. Мы подключены и готовы. Начинаю автоматическую сборку. Приблизительное время завершения пять часов.",
+  "reference_text": "Добро пожаловать домой, сэр. Все системы работают в штатном режиме, температура в гостиной двадцать два градуса.",
   "sampling_rate": 24000,
   "parameters": {
     "speed": 1.06,

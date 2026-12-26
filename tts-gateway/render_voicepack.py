@@ -25,7 +25,7 @@ from f5_tts.api import F5TTS
 
 PACK_DIR = Path("/app/voicepack")
 REF_AUDIO = "/app/baranov_jarvis_reference.wav"
-REF_TEXT = "Я перезагрузился, сэр. Мы подключены и готовы. Начинаю автоматическую сборку. Приблизительное время завершения пять часов."
+REF_TEXT = "Добро пожаловать домой, сэр. Все системы работают в штатном режиме, температура в гостиной двадцать два градуса."
 
 torch.set_num_threads(4)
 

@@ -1,8 +1,15 @@
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [tts_meter]
+
 esphome:
   name: esp32-s3-jarvis-test
   friendly_name: "Джарвис Колонка (Тест)"
   includes:
     - music_capture.h
+    - jarvis_face_data.h
   platformio_options:
     lib_ldf_mode: deep+
   on_boot:
@@ -15,7 +22,13 @@ esphome:
             - media_player.volume_set:
                 id: va_media_player
                 volume: !lambda "return id(speaker_volume).state / 100.0f;"
-      - micro_wake_word.disable_model: wake_stop
+      - if:
+          condition:
+            lambda: "return id(barge_in_stop).state;"
+          then:
+            - micro_wake_word.enable_model: wake_stop
+          else:
+            - micro_wake_word.disable_model: wake_stop
       - if:
           condition:
             lambda: "return !id(fallback_hey_jarvis).state;"
@@ -26,6 +39,10 @@ esphome:
           if (!isnan(id(wake_cutoff).state)) {
             id(wake_ru_jarvis)->set_probability_cutoff((uint8_t)roundf(id(wake_cutoff).state * 2.55f));
           }
+      - light.turn_on:
+          id: jarvis_ring
+          brightness: 55%
+          effect: "Джарвис (авто)"
       - micro_wake_word.start
 
 esp32:
@@ -49,7 +66,7 @@ logger:
 
 api:
   encryption:
-    key: !secret api_encryption_key
+    key: "SmFydmlzVGVzdEVzcDMyUzNWb2ljZTIwMjYxMTI1QUE="
   services:
     - service: play_device_on_sound
       then:
@@ -74,7 +91,7 @@ api:
             if (d < 1000) d = 1000;
             if (d > 8000) d = 8000;
             id(oled_toast_until_ms) = millis() + (uint32_t)d;
-        - component.update: oled_display
+        - component.update: gc9a01_display
     - service: set_oled_track
       variables:
         active: bool
@@ -85,7 +102,26 @@ api:
             id(yt_oled_active) = active;
             id(yt_oled_artist) = artist;
             id(yt_oled_title) = title;
-        - component.update: oled_display
+        - component.update: gc9a01_display
+    - service: set_alarm_ringing
+      variables:
+        active: bool
+      then:
+        - lambda: |-
+            id(alarm_ringing_until_ms) = active ? (millis() + 300000UL) : 0UL;
+        - if:
+            condition:
+              lambda: "return active;"
+            then:
+              - micro_wake_word.enable_model: wake_stop
+              - micro_wake_word.start
+            else:
+              - if:
+                  condition:
+                    lambda: "return !id(barge_in_stop).state && !id(timer_ringing);"
+                  then:
+                    - micro_wake_word.disable_model: wake_stop
+        - component.update: gc9a01_display
   on_client_connected:
     then:
       - delay: 100ms
@@ -93,7 +129,13 @@ api:
           condition:
             lambda: "return !id(va).is_running() && id(va_media_player).state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING;"
           then:
-            - micro_wake_word.disable_model: wake_stop
+            - if:
+                condition:
+                  lambda: "return id(barge_in_stop).state;"
+                then:
+                  - micro_wake_word.enable_model: wake_stop
+                else:
+                  - micro_wake_word.disable_model: wake_stop
             - if:
                 condition:
                   lambda: "return !id(fallback_hey_jarvis).state;"
@@ -110,12 +152,12 @@ ota:
   - platform: esphome
 
 wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
+  ssid: Artrax
+  password: A23012003
   fast_connect: true
   ap:
     ssid: "ESP32-S3-Voice"
-    password: !secret ap_password
+    password: "12345678"
 
 captive_portal:
 
@@ -136,6 +178,24 @@ button:
       - script.execute: music_ring_flow
 
 binary_sensor:
+  - platform: gpio
+    pin: GPIO21
+    name: "Присутствие (OUT)"
+    id: radar_out_pin
+    device_class: occupancy
+
+  - platform: ld2410
+    ld2410_id: radar_ld2410
+    has_target:
+      name: "Присутствие (радар)"
+      id: radar_presence
+    has_moving_target:
+      name: "Движение (радар)"
+      id: radar_moving
+    has_still_target:
+      name: "Статика (радар)"
+      id: radar_still
+
   - platform: gpio
     pin:
       number: GPIO0
@@ -188,9 +248,25 @@ binary_sensor:
         then:
           - if:
               condition:
-                lambda: "return id(timer_ringing);"
+                lambda: "return id(timer_ringing) || (id(alarm_ringing_until_ms) > 0 && (int32_t)(id(alarm_ringing_until_ms) - millis()) > 0);"
               then:
+                - lambda: |-
+                    bool alarm_on = id(alarm_ringing_until_ms) > 0 && (int32_t)(id(alarm_ringing_until_ms) - millis()) > 0;
+                    id(stop_needs_ha) = alarm_on;
+                    id(alarm_ringing_until_ms) = 0;
                 - script.execute: stop_timer_ringing
+                - media_player.stop:
+                    id: va_media_player
+                    announcement: true
+                - if:
+                    condition:
+                      lambda: "return id(stop_needs_ha);"
+                    then:
+                      - homeassistant.service:
+                          service: conversation.process
+                          data:
+                            agent_id: conversation.dzharvis
+                            text: "стоп"
                 - delay: 100ms
                 - micro_wake_word.start
               else:
@@ -213,7 +289,7 @@ binary_sensor:
     entity_id: switch.dzharvis_rezhim_noch
     internal: true
     on_state:
-      - component.update: oled_display
+      - component.update: gc9a01_display
 
 globals:
   - id: timer_ringing
@@ -288,12 +364,20 @@ globals:
     type: bool
     restore_value: false
     initial_value: "false"
+  - id: alarm_ringing_until_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: stop_needs_ha
+    type: bool
+    restore_value: false
+    initial_value: "false"
 
 script:
   - id: thinking_sound_delay
     mode: restart
     then:
-      - delay: 1350ms
+      - delay: 1800ms
       - if:
           condition:
             lambda: "return !id(tts_started) && id(va).is_running() && !id(quiet_wake).state && !id(ha_night_mode).state && id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_IDLE;"
@@ -320,7 +404,7 @@ script:
       - globals.set:
           id: va_ui_state
           value: "5"
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - light.turn_on:
           id: status_led
           red: 60%
@@ -336,7 +420,7 @@ script:
       - globals.set:
           id: va_ui_state
           value: "2"
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - lambda: |-
           jarvis_music::start_upload();
       - wait_until:
@@ -350,7 +434,7 @@ script:
             - globals.set:
                 id: va_ui_state
                 value: "0"
-            - component.update: oled_display
+            - component.update: gc9a01_display
       - if:
           condition:
             lambda: "return !id(va).is_running() && !id(timer_ringing);"
@@ -363,7 +447,7 @@ script:
       - globals.set:
           id: va_ui_state
           value: "2"
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - lambda: |-
           if (jarvis_music::prepare_ring_snapshot(28800) > 16000) {
             jarvis_music::start_upload(true);
@@ -379,7 +463,7 @@ script:
             - globals.set:
                 id: va_ui_state
                 value: "0"
-            - component.update: oled_display
+            - component.update: gc9a01_display
 
   - id: stop_timer_ringing
     mode: single
@@ -392,7 +476,13 @@ script:
           id: va_media_player
           announcement: true
       - light.turn_off: status_led
-      - micro_wake_word.disable_model: wake_stop
+      - if:
+          condition:
+            lambda: "return id(barge_in_stop).state;"
+          then:
+            - micro_wake_word.enable_model: wake_stop
+          else:
+            - micro_wake_word.disable_model: wake_stop
       - if:
           condition:
             lambda: "return !id(fallback_hey_jarvis).state;"
@@ -432,14 +522,30 @@ script:
           value: "false"
 
 # =========================
-# OLED 0.91" 128x32 (I2C: SDA=GPIO15, SCK/SCL=GPIO16)
+# GC9A01 1.28" 240x240 IPS (SPI: SCL=GPIO12, SDA=GPIO11, DC=GPIO10, CS=GPIO13, RST=GPIO14)
 # =========================
+spi:
+  id: spi_gc9a01
+  clk_pin: GPIO12
+  mosi_pin: GPIO11
+
 i2c:
-  sda: GPIO15
-  scl: GPIO16
+  id: bus_scd41
+  sda: GPIO16
+  scl: GPIO17
   scan: true
-  frequency: 400kHz
-  id: bus_a
+
+uart:
+  id: uart_ld2410
+  rx_pin: GPIO38
+  tx_pin: GPIO39
+  baud_rate: 256000
+  parity: NONE
+  stop_bits: 1
+
+ld2410:
+  id: radar_ld2410
+  uart_id: uart_ld2410
 
 time:
   - platform: homeassistant
@@ -447,315 +553,683 @@ time:
 
 font:
   - file: "C:/Windows/Fonts/seguisb.ttf"
-    id: font_oled_big
-    size: 24
+    id: font_gc_clock
+    size: 48
     glyphs: "0123456789:-.+ °C%"
   - file: "C:/Windows/Fonts/seguisb.ttf"
-    id: font_oled_med
-    size: 18
-    glyphs: "0123456789+-°C."
+    id: font_gc_med
+    size: 24
+    glyphs: ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyzАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя…—°'
   - file: "C:/Windows/Fonts/seguisb.ttf"
-    id: font_oled_small
-    size: 11
+    id: font_gc_small
+    size: 15
     glyphs: ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyzАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя…—°'
 
 display:
-  - platform: ssd1306_i2c
-    id: oled_display
-    model: "SSD1306 128x32"
-    i2c_id: bus_a
-    address: 0x3C
-    update_interval: 100ms
+  - platform: mipi_spi
+    id: gc9a01_display
+    model: GC9A01A
+    spi_id: spi_gc9a01
+    cs_pin: GPIO13
+    dc_pin: GPIO10
+    reset_pin: GPIO14
+    data_rate: 80MHz
+    color_depth: 16bit
+    dimensions:
+      height: 240
+      width: 240
+    invert_colors: true
+    auto_clear_enabled: false
+    update_interval: 50ms
     lambda: |-
-      static uint16_t anim = 0;
-      static float smooth_amp = 1.5f;
-      static float wave_phase = 0.0f;
-      anim++;
+      static uint32_t gc_prev_ms = 0;
+      static int gc_last_mode = -1;
+      static int gc_last_min = -1;
+      static int gc_last_vol = -1;
+      static std::string gc_last_toast = "";
+      static std::string gc_last_track = "";
+      static uint32_t gc_track_start_ms = 0;
+      static int gc_a_w = 0, gc_t_w = 0, gc_sep_w_med = 0, gc_sep_w_sm = 0;
+      static std::string gc_a_loop = "", gc_t_loop = "";
+      static bool gc_a_scroll = false, gc_t_scroll = false;
+
+      uint32_t now_ms = millis();
+      float dt = (gc_prev_ms == 0) ? 0.055f : (float)(now_ms - gc_prev_ms) * 0.001f;
+      if (dt < 0.01f) dt = 0.01f;
+      if (dt > 0.25f) dt = 0.25f;
+      gc_prev_ms = now_ms;
+      float t_s = (float)now_ms * 0.001f;
+
+      static float gc_amp = 10.0f;
+      static float gc_mouth = 0.0f;
+      static float gc_env_ceil = 200.0f;
+      static float gc_env_floor = 20.0f;
+      static int gc_last_m_idx = -1;
+      static int gc_last_e_idx = -1;
+      static uint32_t gc_env_log_ms = 0;
+      static uint32_t gc_next_blink_ms = 0;
+      static uint32_t gc_blink_start_ms = 0;
+      static float gc_phase = 0.0f;
+      static float gc_mic_r = 0.0f;
+
+      const int cx = 120;
+      const int cy = 120;
+      const Color c_bg(0, 0, 0);
+      const Color c_cyan(0, 225, 255);
+      const Color c_cyan_dim(0, 88, 120);
+      const Color c_cyan_dark(0, 42, 60);
+      const Color c_amber(255, 170, 0);
+      const Color c_amber_dim(95, 50, 0);
+      const Color c_red(255, 48, 48);
+      const Color c_violet(170, 90, 255);
+      const Color c_white(235, 248, 255);
+      const Color c_muted(115, 165, 185);
+
+      auto draw_ring = [&](int r, int thick, Color col) {
+        for (int t = 0; t < thick; t++) {
+          if (r - t > 1) it.circle(cx, cy, r - t, col);
+        }
+      };
+
+      auto draw_arc = [&](int r, int thick, float a0_deg, float a1_deg, Color col) {
+        const float deg2rad = 3.1415926f / 180.0f;
+        int steps = (int)fabsf(a1_deg - a0_deg) / 5;
+        if (steps < 3) steps = 3;
+        for (int t = 0; t < thick; t++) {
+          int rt = r - t;
+          if (rt <= 1) continue;
+          int px = 0, py = 0;
+          for (int i = 0; i <= steps; i++) {
+            float ang = (a0_deg + (a1_deg - a0_deg) * ((float)i / (float)steps)) * deg2rad;
+            int x = cx + (int)roundf(rt * cosf(ang));
+            int y = cy + (int)roundf(rt * sinf(ang));
+            if (i > 0) it.line(px, py, x, y, col);
+            px = x; py = y;
+          }
+        }
+      };
+
+      if (!id(oled_enabled).state) {
+        gc_last_mode = 99;
+        it.fill(c_bg);
+        return;
+      }
+
       int st = id(va_ui_state);
       bool is_announcing = (id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING);
-      bool is_speaking = (st == 3) || (id(tts_started) && is_announcing);
-      bool music_on = id(yt_oled_active) || (id(ha_music_state).state == "playing") || (id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING);
+      bool tts_audio_live = id(announcement_meter)->is_active();
+      bool is_speaking = (st != 1) && ((st == 3) || (id(tts_started) && (is_announcing || tts_audio_live)));
+      bool music_on = (st == 0) && !is_announcing && !tts_audio_live && (id(yt_oled_active) || (id(ha_music_state).state == "playing"));
       int t_secs = id(active_timer_secs);
+      bool show_toast = !id(oled_toast_text).empty() && (int32_t)(id(oled_toast_until_ms) - now_ms) > 0;
+      bool show_vol = id(boot_settled) && (int32_t)(id(vol_popup_until_ms) - now_ms) > 0;
 
-      bool show_toast = !id(oled_toast_text).empty() && (int32_t)(id(oled_toast_until_ms) - millis()) > 0;
-      if (!id(oled_enabled).state) {
-        return;
-      }
-      if (id(ha_night_mode).state && st == 0 && !is_speaking && !id(timer_ringing) && t_secs < 0 && !music_on && !show_toast) {
-        return;
-      }
-
+      // 1. Alarm / Timer ringing
       if (id(timer_ringing)) {
-        if ((anim / 6) % 2 == 0) {
-          it.filled_rectangle(0, 0, 128, 32);
-          it.print(64, 16, id(font_oled_small), COLOR_OFF, TextAlign::CENTER, "ТАЙМЕР ГОТОВ!");
-        } else {
-          it.rectangle(0, 0, 128, 32);
-          it.print(64, 16, id(font_oled_small), COLOR_ON, TextAlign::CENTER, "ТАЙМЕР ГОТОВ!");
-        }
+        gc_last_mode = 1;
+        it.fill(c_bg);
+        bool flash = (((int)(t_s * 3.0f)) % 2 == 0);
+        Color rc = flash ? c_red : c_amber;
+        float rot = fmodf(t_s * 180.0f, 360.0f);
+        draw_ring(116, 5, rc);
+        draw_arc(98, 3, rot, rot + 120, c_white);
+        draw_arc(98, 3, rot + 180, rot + 300, c_white);
+        it.print(cx, cy - 12, id(font_gc_med), rc, TextAlign::CENTER, "ТАЙМЕР!");
+        it.print(cx, cy + 20, id(font_gc_small), c_white, TextAlign::CENTER, "Скажи «стоп»");
         return;
       }
 
+      // 2. Listening (smooth live mic energy ring)
       if (st == 1) {
-        it.rectangle(0, 0, 128, 32);
-        it.print(6, 5, id(font_oled_small), "ДЖАРВИС");
-        it.print(6, 17, id(font_oled_small), "СЛУШАЮ...");
-        int bar = std::min(44, std::max(4, id(mic_peak_window) / 220));
-        it.filled_rectangle(78, 12, bar, 8);
+        gc_last_mode = 2;
+        it.fill(c_bg);
+        int peak = id(mic_peak_window);
+        float target_r = std::min(16.0f, std::max(0.0f, (float)peak / 460.0f));
+        gc_mic_r += (target_r - gc_mic_r) * (1.0f - expf(-dt * 12.0f));
+        int extra = (int)roundf(gc_mic_r + 1.5f * sinf(t_s * 6.0f));
+        float rot = fmodf(t_s * 95.0f, 360.0f);
+        draw_ring(116, 2, c_cyan_dark);
+        draw_arc(116, 4, rot, rot + 110, c_cyan);
+        draw_arc(116, 4, rot + 180, rot + 290, c_cyan);
+        it.circle(cx, cy, 80 + extra, c_cyan);
+        it.circle(cx, cy, 78 + extra, c_cyan_dim);
+        it.print(cx, cy - 16, id(font_gc_med), c_white, TextAlign::CENTER, "ДЖАРВИС");
+        it.print(cx, cy + 16, id(font_gc_small), c_cyan, TextAlign::CENTER, "СЛУШАЮ...");
         return;
+      } else {
+        gc_mic_r *= expf(-dt * 8.0f);
       }
 
+      // 3. Speaking (ZERO-COPY SPI blit: base ONCE, dirty mouth/eye patches ONLY -> <2ms/frame!)
       if (is_speaking) {
-        int env_raw = id(tts_peak_env);
-        id(tts_peak_env) = (int)(env_raw * 0.45f);
-        float target_amp = 4.0f;
-        if (env_raw > 40) {
-          float norm = (log10f((float)env_raw) - 1.60f) / 1.35f;
+        if (gc_last_mode != 3) {
+          gc_last_mode = 3;
+          gc_last_m_idx = 0;
+          gc_last_e_idx = 0;
+          gc_mouth = 0.0f;
+          gc_env_ceil = 3200.0f;
+          gc_env_floor = 180.0f;
+          gc_next_blink_ms = now_ms + 1100;
+          gc_blink_start_ms = 0;
+          it.draw_pixels_at(0, 0, 240, 240, JARVIS_FACE_BASE, display::COLOR_ORDER_RGB, display::COLOR_BITNESS_565, true);
+        }
+
+        // Exact pre-volume 16-bit PCM amplitude aligned to hardware I2S DMA playout clock!
+        // Works identically at 12% whisper and 96% loud — zero mic/echo/reverb lag.
+        uint16_t pcm_lvl = id(announcement_meter)->current_level();
+        float e = (float)pcm_lvl;
+        if (e > gc_env_ceil) gc_env_ceil = e;
+        else gc_env_ceil = gc_env_ceil * 0.988f + std::max(2600.0f, e) * 0.012f;
+        if (gc_env_ceil < 2400.0f) gc_env_ceil = 2400.0f;
+        if (gc_env_ceil > 12000.0f) gc_env_ceil = 12000.0f;
+
+        float target_m = 0.0f;
+        if (e > 220.0f) {
+          float norm = (e - 220.0f) / std::max(1400.0f, gc_env_ceil - 220.0f);
           if (norm < 0.0f) norm = 0.0f;
           if (norm > 1.0f) norm = 1.0f;
-          target_amp = 4.0f + powf(norm, 0.70f) * 11.5f;
+          target_m = powf(norm, 0.72f);
         }
-        smooth_amp = smooth_amp * 0.35f + target_amp * 0.65f;
-        wave_phase += 0.62f;
 
-        const int cy = 16;
-        it.line(0, cy, 127, cy);
+        // Fast snap open on vowels, crisp close on consonants/pauses
+        float rate = (target_m > gc_mouth) ? 38.0f : 26.0f;
+        gc_mouth += (target_m - gc_mouth) * (1.0f - expf(-dt * rate));
+        if (gc_mouth < 0.04f) gc_mouth = 0.0f;
 
-        int px = 0, py1 = cy, py2 = cy, py3 = cy;
-        for (int x = 0; x <= 127; x += 2) {
-          float s = sinf(3.1415926f * (float)x / 127.0f);
-          float win = s * (0.35f + 0.65f * s);
-          float a = smooth_amp * win;
-          int y1 = cy - (int)roundf(a * sinf((float)x * 0.14f - wave_phase));
-          int y2 = cy - (int)roundf(a * 0.78f * sinf((float)x * 0.205f + wave_phase * 0.9f + 0.8f));
-          int y3 = cy + (int)roundf(a * 0.65f * sinf((float)x * 0.11f - wave_phase * 1.3f + 1.5f));
-          if (y1 < 0) y1 = 0; else if (y1 > 31) y1 = 31;
-          if (y2 < 0) y2 = 0; else if (y2 > 31) y2 = 31;
-          if (y3 < 0) y3 = 0; else if (y3 > 31) y3 = 31;
-          if (x > 0) {
-            it.line(px, py1, x, y1);
-            it.line(px, py2, x, y2);
-            it.line(px, py3, x, y3);
+        int m_idx = (int)roundf(gc_mouth * 5.0f);
+        if (m_idx < 0) m_idx = 0;
+        else if (m_idx > 5) m_idx = 5;
+        if (m_idx != gc_last_m_idx) {
+          gc_last_m_idx = m_idx;
+          it.draw_pixels_at(66, 146, 108, 68, JARVIS_MOUTHS[m_idx], display::COLOR_ORDER_RGB, display::COLOR_BITNESS_565, true);
+        }
+
+        // Natural blinking + voice-synced iris glow (zero CPU, 2 tiny 28x20 SPI patches!)
+        int e_idx = 0;
+        if (gc_blink_start_ms > 0) {
+          uint32_t bd = now_ms - gc_blink_start_ms;
+          if (bd < 60) e_idx = 3;
+          else if (bd < 150) e_idx = 4;
+          else if (bd < 210) e_idx = 3;
+          else {
+            gc_blink_start_ms = 0;
+            gc_next_blink_ms = now_ms + 1900 + (esp_random() % 1900);
           }
-          px = x; py1 = y1; py2 = y2; py3 = y3;
+        } else if ((int32_t)(now_ms - gc_next_blink_ms) >= 0) {
+          gc_blink_start_ms = now_ms;
+          e_idx = 3;
+        } else {
+          e_idx = (gc_mouth > 0.65f) ? 2 : ((gc_mouth > 0.25f) ? 1 : 0);
+        }
+        if (e_idx != gc_last_e_idx) {
+          gc_last_e_idx = e_idx;
+          it.draw_pixels_at(76, 94, 28, 20, JARVIS_EYES_L[e_idx], display::COLOR_ORDER_RGB, display::COLOR_BITNESS_565, true);
+          it.draw_pixels_at(137, 94, 28, 20, JARVIS_EYES_R[e_idx], display::COLOR_ORDER_RGB, display::COLOR_BITNESS_565, true);
+        }
+
+        if ((now_ms - gc_env_log_ms) > 350) {
+          gc_env_log_ms = now_ms;
+          ESP_LOGD("face", "pcm=%u ceil=%.0f m=%.2f m_idx=%d e_idx=%d", (unsigned)pcm_lvl, gc_env_ceil, gc_mouth, m_idx, e_idx);
         }
         return;
       } else {
-        smooth_amp = 4.0f;
+        gc_amp = 10.0f;
+        gc_mouth = 0.0f;
+        gc_last_m_idx = -1;
+        gc_last_e_idx = -1;
+        gc_blink_start_ms = 0;
+        id(tts_peak_env) = 0;
       }
 
+      // 4. Shazam radar
       if (st == 5) {
-        it.rectangle(0, 0, 128, 32);
-        it.print(6, 5, id(font_oled_small), "ШАЗАМ");
-        it.print(6, 17, id(font_oled_small), "СЛУШАЮ ТРЕК");
-        int bar = std::min(36, std::max(4, id(mic_peak_window) / 140));
-        it.filled_rectangle(86, 6, bar, 6);
+        gc_last_mode = 4;
+        it.fill(c_bg);
+        float rot = fmodf(t_s * 140.0f, 360.0f);
+        draw_ring(116, 2, c_cyan_dark);
+        draw_arc(116, 4, rot, rot + 75, c_violet);
+        draw_arc(86, 3, -rot, -rot + 120, c_cyan);
+        it.print(cx, cy - 12, id(font_gc_med), c_white, TextAlign::CENTER, "SHAZAM");
+        it.print(cx, cy + 20, id(font_gc_small), c_violet, TextAlign::CENTER, "СЛУШАЮ ТРЕК");
         return;
       }
 
+      // 5. Thinking (rotating amber arcs)
       if (st == 2) {
-        it.print(6, 5, id(font_oled_small), "ДЖАРВИС");
-        int d = (anim / 4) % 4;
+        gc_last_mode = 5;
+        it.fill(c_bg);
+        float rot = fmodf(t_s * 155.0f, 360.0f);
+        draw_ring(116, 2, c_amber_dim);
+        draw_arc(116, 4, rot, rot + 80, c_amber);
+        draw_arc(116, 4, rot + 180, rot + 260, c_amber);
+        draw_arc(94, 3, -rot * 1.4f, -rot * 1.4f + 100, c_amber);
+        int d = ((int)(t_s * 3.0f)) % 4;
         const char* dots = (d == 0) ? "ДУМАЮ" : (d == 1) ? "ДУМАЮ." : (d == 2) ? "ДУМАЮ.." : "ДУМАЮ...";
-        it.print(6, 17, id(font_oled_small), dots);
-        it.filled_circle(98 + d * 6, 22, 2);
+        it.print(cx, cy - 10, id(font_gc_med), c_amber, TextAlign::CENTER, dots);
         return;
       }
 
+      // 6. Network error
       if (st == 4) {
-        it.print(64, 16, id(font_oled_small), TextAlign::CENTER, "ОШИБКА СЕТИ");
+        gc_last_mode = 6;
+        it.fill(c_bg);
+        draw_ring(116, 4, c_red);
+        it.print(cx, cy - 10, id(font_gc_med), c_red, TextAlign::CENTER, "ОШИБКА СЕТИ");
         return;
       }
 
-      if (id(boot_settled) && (int32_t)(id(vol_popup_until_ms) - millis()) > 0) {
+      // 7. Volume arc popup
+      if (show_vol) {
         int vol = (int)roundf(id(speaker_volume).state);
         if (vol < 0) vol = 0; else if (vol > 100) vol = 100;
-        it.print(4, 2, id(font_oled_small), "ГРОМКОСТЬ");
-        it.printf(90, 2, id(font_oled_small), "%d%%", vol);
-        it.rectangle(4, 18, 120, 10);
-        int fill_w = (vol * 116) / 100;
-        if (fill_w > 0) it.filled_rectangle(6, 20, fill_w, 6);
+        gc_last_mode = 7;
+        gc_last_vol = vol;
+        it.fill(c_bg);
+        draw_arc(112, 7, 135, 405, c_cyan_dark);
+        if (vol > 0) draw_arc(112, 7, 135, 135 + 2.7f * (float)vol, c_cyan);
+        it.printf(cx, cy - 14, id(font_gc_clock), c_white, TextAlign::CENTER, "%d%%", vol);
+        it.print(cx, cy + 36, id(font_gc_small), c_cyan, TextAlign::CENTER, "ГРОМКОСТЬ");
         return;
       }
 
+      // 8. Toast message
       if (show_toast) {
-        it.rectangle(0, 0, 128, 32);
         std::string msg = id(oled_toast_text);
+        gc_last_mode = 8;
+        gc_last_toast = msg;
+        it.fill(c_bg);
+        draw_ring(116, 3, c_amber);
         size_t nl = msg.find('\n');
         if (nl == std::string::npos) {
-          // Split long single-line toast by space near ~18 chars
-          size_t cut = 0;
-          int cp = 0;
+          size_t cut = 0; int cp = 0;
           for (size_t i = 0; i < msg.size(); i++) {
             if ((((unsigned char)msg[i]) & 0xC0) != 0x80) cp++;
-            if (cp <= 20 && msg[i] == ' ') cut = i;
-            if (cp > 20) break;
+            if (cp <= 18 && msg[i] == ' ') cut = i;
+            if (cp > 18) break;
           }
-          if (cp > 20 && cut > 4) nl = cut;
+          if (cp > 18 && cut > 4) nl = cut;
         }
         if (nl != std::string::npos) {
-          std::string l1 = msg.substr(0, nl);
-          std::string l2 = msg.substr(nl + 1);
-          it.print(64, 8, id(font_oled_small), TextAlign::CENTER, l1.c_str());
-          it.print(64, 22, id(font_oled_small), TextAlign::CENTER, l2.c_str());
+          it.print(cx, cy - 16, id(font_gc_small), c_white, TextAlign::CENTER, msg.substr(0, nl).c_str());
+          it.print(cx, cy + 8, id(font_gc_small), c_white, TextAlign::CENTER, msg.substr(nl + 1).c_str());
         } else {
-          it.print(64, 16, id(font_oled_small), TextAlign::CENTER, msg.c_str());
+          it.print(cx, cy - 4, id(font_gc_small), c_white, TextAlign::CENTER, msg.c_str());
         }
         return;
       }
 
+      // 9. Active countdown timer
       if (t_secs >= 0) {
+        gc_last_mode = 9;
+        it.fill(c_bg);
+        float rot = fmodf(t_s * 38.0f, 360.0f);
+        draw_ring(116, 2, c_cyan_dark);
+        draw_arc(116, 4, rot, rot + 70, c_amber);
         int hrs = t_secs / 3600;
         int mins = (t_secs % 3600) / 60;
         int secs = t_secs % 60;
-        if (hrs > 0) {
-          it.printf(2, 3, id(font_oled_big), "%d:%02d", hrs, mins);
-        } else {
-          it.printf(2, 3, id(font_oled_big), "%02d:%02d", mins, secs);
-        }
-        it.print(76, 4, id(font_oled_small), "ТАЙМЕР");
+        if (hrs > 0) it.printf(cx, cy - 22, id(font_gc_clock), c_white, TextAlign::CENTER, "%d:%02d", hrs, mins);
+        else it.printf(cx, cy - 22, id(font_gc_clock), c_white, TextAlign::CENTER, "%02d:%02d", mins, secs);
+        it.print(cx, cy - 52, id(font_gc_small), c_amber, TextAlign::CENTER, "ТАЙМЕР");
         auto now = id(ha_time).now();
-        if (now.is_valid()) {
-          it.strftime(76, 18, id(font_oled_small), "%H:%M", now);
-        } else if (!isnan(id(ha_weather_temp).state)) {
-          it.printf(76, 18, id(font_oled_small), "%.0f°C", roundf(id(ha_weather_temp).state));
-        }
+        if (now.is_valid()) it.strftime(cx, cy + 44, id(font_gc_small), c_muted, TextAlign::CENTER, "%H:%M", now);
         return;
       }
 
+      // 10. Music playback: STATIC ring + cached bounds + full clean frame (zero artifacts!)
       if (music_on) {
-        // Tiny pixel eighth-note icon
-        it.filled_circle(3, 10, 2);
-        it.filled_circle(9, 9, 2);
-        it.line(5, 10, 5, 3);
-        it.line(11, 9, 11, 2);
-        it.line(5, 3, 11, 2);
-
-        std::string artist;
-        std::string title;
-        if (id(yt_oled_active)) {
-          artist = id(yt_oled_artist);
-          title = id(yt_oled_title);
-        } else if (id(ha_music_state).state == "playing") {
-          artist = id(ha_music_artist).state;
-          title = id(ha_music_title).state;
-        }
+        auto now = id(ha_time).now();
+        std::string artist = id(yt_oled_active) ? id(yt_oled_artist) : id(ha_music_artist).state;
+        std::string title = id(yt_oled_active) ? id(yt_oled_title) : id(ha_music_title).state;
         if (artist.empty() || artist == "unknown" || artist == "unavailable") artist = "Музыка";
         if (title.empty() || title == "unknown" || title == "unavailable") title = "Воспроизведение";
 
-        int acp_len = 0;
-        for (size_t i = 0; i < artist.size(); i++) {
-          if ((((unsigned char)artist[i]) & 0xC0) != 0x80) acp_len++;
-        }
-        char art_buf[64];
-        if (acp_len <= 11) {
-          it.print(15, 2, id(font_oled_small), artist.c_str());
-        } else {
-          std::string a_loop = artist + " - " + artist;
-          int a_mod = acp_len + 3;
-          int a_off = ((anim / 5) % a_mod);
-          size_t ab_pos = 0;
-          int a_seen = 0;
-          while (ab_pos < a_loop.size() && a_seen < a_off) {
-            ab_pos++;
-            while (ab_pos < a_loop.size() && ((((unsigned char)a_loop[ab_pos]) & 0xC0) == 0x80)) ab_pos++;
-            a_seen++;
-          }
-          int ai = 0, acp = 0;
-          for (size_t i = ab_pos; i < a_loop.size() && ai < 58; i++) {
-            unsigned char c = (unsigned char)a_loop[i];
-            if ((c & 0xC0) != 0x80) {
-              if (acp >= 12) break;
-              acp++;
-            }
-            art_buf[ai++] = a_loop[i];
-          }
-          art_buf[ai] = '\0';
-          it.print(15, 2, id(font_oled_small), art_buf);
+        std::string cur_key = artist + "\x1F" + title;
+        bool track_changed = (cur_key != gc_last_track);
+        gc_last_mode = 10;
+
+        it.fill(c_bg);
+        // Static glowing violet/cyan ring (saves CPU & zero per-frame arc math)
+        draw_ring(116, 2, c_cyan_dark);
+        draw_arc(116, 4, 210, 330, c_violet);
+        draw_arc(116, 4, 30, 150, c_cyan);
+
+        if (now.is_valid()) it.strftime(cx, 48, id(font_gc_small), c_muted, TextAlign::CENTER, "%H:%M", now);
+
+        const int a_left = 26, a_right = 214, a_box = a_right - a_left;
+        const int t_left = 26, t_right = 214, t_box = t_right - t_left;
+
+        if (track_changed) {
+          gc_last_track = cur_key;
+          gc_track_start_ms = now_ms;
+          const char* sep = "   —   ";
+          int bx = 0, by = 0, bh = 0;
+          it.get_text_bounds(0, 0, sep, id(font_gc_med), TextAlign::TOP_LEFT, &bx, &by, &gc_sep_w_med, &bh);
+          it.get_text_bounds(0, 0, sep, id(font_gc_small), TextAlign::TOP_LEFT, &bx, &by, &gc_sep_w_sm, &bh);
+          it.get_text_bounds(0, 0, artist.c_str(), id(font_gc_med), TextAlign::TOP_LEFT, &bx, &by, &gc_a_w, &bh);
+          it.get_text_bounds(0, 0, title.c_str(), id(font_gc_small), TextAlign::TOP_LEFT, &bx, &by, &gc_t_w, &bh);
+          gc_a_scroll = (gc_a_w > a_box);
+          gc_t_scroll = (gc_t_w > t_box);
+          gc_a_loop = gc_a_scroll ? (artist + sep + artist) : artist;
+          gc_t_loop = gc_t_scroll ? (title + sep + title) : title;
         }
 
+        float elapsed_s = (float)(now_ms - gc_track_start_ms) * 0.001f;
+        float scroll_t = (elapsed_s > 1.4f) ? (elapsed_s - 1.4f) : 0.0f;
+
+        if (!gc_a_scroll) {
+          it.print(cx, cy - 22, id(font_gc_med), c_cyan, TextAlign::CENTER, artist.c_str());
+        } else {
+          float off_a = fmodf(scroll_t * 30.0f, (float)(gc_a_w + gc_sep_w_med));
+          it.start_clipping(a_left, cy - 40, a_right, cy - 2);
+          it.print(a_left - (int)roundf(off_a), cy - 22, id(font_gc_med), c_cyan, TextAlign::CENTER_LEFT, gc_a_loop.c_str());
+          it.end_clipping();
+        }
+
+        if (!gc_t_scroll) {
+          it.print(cx, cy + 16, id(font_gc_small), c_white, TextAlign::CENTER, title.c_str());
+        } else {
+          float off_t = fmodf(scroll_t * 26.0f, (float)(gc_t_w + gc_sep_w_sm));
+          it.start_clipping(t_left, cy + 2, t_right, cy + 32);
+          it.print(t_left - (int)roundf(off_t), cy + 16, id(font_gc_small), c_white, TextAlign::CENTER_LEFT, gc_t_loop.c_str());
+          it.end_clipping();
+        }
+
+        // Crisp vector eighth-note icon instead of missing '♫' glyph
+        it.filled_circle(cx - 38, 188, 3, c_violet);
+        it.filled_circle(cx - 29, 186, 3, c_violet);
+        it.line(cx - 36, 188, cx - 36, 177, c_violet);
+        it.line(cx - 27, 186, cx - 27, 175, c_violet);
+        it.line(cx - 36, 177, cx - 27, 175, c_violet);
+        it.print(cx + 8, 182, id(font_gc_small), c_violet, TextAlign::CENTER, "ИГРАЕТ");
+        return;
+      }
+
+      // 11. Night mode (no BLK pin on 7-pin module -> dim amber minimalist clock)
+      if (id(ha_night_mode).state) {
         auto now = id(ha_time).now();
+        gc_last_mode = 11;
+        it.fill(c_bg);
         if (now.is_valid()) {
-          it.strftime(95, 2, id(font_oled_small), "%H:%M", now);
-        }
-
-        int cp_len = 0;
-        for (size_t i = 0; i < title.size(); i++) {
-          if ((((unsigned char)title[i]) & 0xC0) != 0x80) cp_len++;
-        }
-        if (cp_len <= 19) {
-          it.print(2, 17, id(font_oled_small), title.c_str());
+          it.strftime(cx, cy - 24, id(font_gc_clock), c_amber_dim, TextAlign::CENTER, "%H:%M", now);
         } else {
-          std::string loop_str = title + "  -  " + title;
-          int loop_cp = cp_len + 5;
-          int off = ((anim / 5) % loop_cp);
-          size_t byte_pos = 0;
-          int seen = 0;
-          while (byte_pos < loop_str.size() && seen < off) {
-            byte_pos++;
-            while (byte_pos < loop_str.size() && ((((unsigned char)loop_str[byte_pos]) & 0xC0) == 0x80)) {
-              byte_pos++;
-            }
-            seen++;
-          }
-          char trk_buf[96];
-          int ti = 0, tcp = 0;
-          for (size_t i = byte_pos; i < loop_str.size() && ti < 90; i++) {
-            unsigned char c = (unsigned char)loop_str[i];
-            if ((c & 0xC0) != 0x80) {
-              if (tcp >= 20) break;
-              tcp++;
-            }
-            trk_buf[ti++] = loop_str[i];
-          }
-          trk_buf[ti] = '\0';
-          it.print(2, 17, id(font_oled_small), trk_buf);
+          it.print(cx, cy - 10, id(font_gc_small), c_amber_dim, TextAlign::CENTER, "J.A.R.V.I.S.");
         }
         return;
       }
 
-      if (id(mute).state) {
-        it.print(4, 4, id(font_oled_small), "МИКР.");
-        it.print(4, 17, id(font_oled_small), "ВЫКЛ");
+      // 12. Idle Arc Reactor watch face (refined walnut-render precision dial + real seconds!)
+      gc_last_mode = 12;
+      it.fill(c_bg);
+      auto now = id(ha_time).now();
+
+      // Track sub-second fraction for silky-smooth real-time second sweep
+      static int gc_last_sec = -1;
+      static uint32_t gc_sec_ms = 0;
+      float sec_f = 0.0f;
+      if (now.is_valid()) {
+        if (now.second != gc_last_sec) {
+          gc_last_sec = now.second;
+          gc_sec_ms = now_ms;
+        }
+        float frac = std::min(1.0f, (float)(now_ms - gc_sec_ms) * 0.001f);
+        sec_f = (float)now.second + frac;
       } else {
-        auto now = id(ha_time).now();
-        if (now.is_valid()) {
-          it.strftime(0, 3, id(font_oled_big), "%H:%M", now);
+        sec_f = fmodf(t_s, 60.0f);
+      }
+      const float sweep_deg = fmodf(sec_f * 6.0f, 360.0f);
+
+      // Outer & inner hairline bezel rings
+      draw_ring(114, 1, c_cyan_dim);
+      draw_ring(89, 1, c_cyan_dim);
+
+      // 36 crisp radial tick marks with 4 double-bar cardinal markers (12/3/6/9)
+      for (int k = 0; k < 36; k++) {
+        float deg = (float)(k * 10);
+        float diff = fabsf(fmodf(deg - sweep_deg + 540.0f, 360.0f) - 180.0f);
+        Color tc = (diff < 18.0f) ? c_cyan : (k % 3 == 0 ? c_cyan_dim : c_cyan_dark);
+        if (k % 9 == 0) {
+          // Cardinal double-bar marker
+          float a1 = (deg - 1.8f - 90.0f) * 0.01745329f;
+          float a2 = (deg + 1.8f - 90.0f) * 0.01745329f;
+          int x1s = cx + (int)roundf(cosf(a1) * 91.0f), y1s = cy + (int)roundf(sinf(a1) * 91.0f);
+          int x1e = cx + (int)roundf(cosf(a1) * 111.0f), y1e = cy + (int)roundf(sinf(a1) * 111.0f);
+          int x2s = cx + (int)roundf(cosf(a2) * 91.0f), y2s = cy + (int)roundf(sinf(a2) * 91.0f);
+          int x2e = cx + (int)roundf(cosf(a2) * 111.0f), y2e = cy + (int)roundf(sinf(a2) * 111.0f);
+          it.line(x1s, y1s, x1e, y1e, c_cyan);
+          it.line(x2s, y2s, x2e, y2e, c_cyan);
         } else {
-          it.print(4, 9, id(font_oled_small), "JARVIS");
+          float rad = (deg - 90.0f) * 0.01745329f;
+          float r_in = (k % 3 == 0) ? 92.0f : 98.0f;
+          float r_out = (k % 3 == 0) ? 109.0f : 107.0f;
+          it.line(
+            cx + (int)roundf(cosf(rad) * r_in),
+            cy + (int)roundf(sinf(rad) * r_in),
+            cx + (int)roundf(cosf(rad) * r_out),
+            cy + (int)roundf(sinf(rad) * r_out),
+            tc
+          );
         }
       }
 
-      if (!isnan(id(ha_weather_temp).state)) {
-        it.printf(68, 0, id(font_oled_med), "%+.0f°", roundf(id(ha_weather_temp).state));
+      // Glowing second-hand indicator right between the two bezel rings
+      float srad = (sweep_deg - 90.0f) * 0.01745329f;
+      it.filled_circle(
+        cx + (int)roundf(cosf(srad) * 101.5f),
+        cy + (int)roundf(sinf(srad) * 101.5f),
+        3,
+        Color(220, 250, 255)
+      );
+
+      if (id(mute).state) {
+        it.print(cx, cy - 12, id(font_gc_med), c_red, TextAlign::CENTER, "МИКР. ВЫКЛ");
       } else {
-        it.print(68, 0, id(font_oled_med), "--°");
+        if (now.is_valid()) {
+          it.strftime(cx, cy - 34, id(font_gc_clock), Color(165, 240, 255), TextAlign::CENTER, "%H:%M", now);
+        } else {
+          it.print(cx, cy - 14, id(font_gc_med), c_cyan, TextAlign::CENTER, "J.A.R.V.I.S.");
+        }
       }
-      std::string cond = id(ha_weather_cond).state;
-      const char* cond_ru = "Погода";
-      if (cond == "sunny" || cond == "clear-night") cond_ru = "Ясно";
-      else if (cond == "partlycloudy") cond_ru = "Облачно";
-      else if (cond == "cloudy") cond_ru = "Пасмурно";
-      else if (cond == "rainy") cond_ru = "Дождь";
-      else if (cond == "pouring") cond_ru = "Ливень";
-      else if (cond == "snowy") cond_ru = "Снег";
-      else if (cond == "snowy-rainy") cond_ru = "Мокр.снег";
-      else if (cond == "fog") cond_ru = "Туман";
-      else if (cond == "lightning" || cond == "lightning-rainy") cond_ru = "Гроза";
-      else if (cond == "windy" || cond == "windy-variant") cond_ru = "Ветер";
-      it.print(68, 20, id(font_oled_small), cond_ru);
+
+      const bool has_scd_th = !isnan(id(scd41_temp).state) && !isnan(id(scd41_humidity).state);
+      const bool has_scd_co2 = !isnan(id(scd41_co2).state);
+      if (has_scd_th || has_scd_co2) {
+        if (has_scd_th) {
+          it.printf(cx, 134, id(font_gc_small), c_white, TextAlign::CENTER, "%.1f°C   %.0f%%", id(scd41_temp).state, id(scd41_humidity).state);
+        }
+        if (has_scd_co2) {
+          float co2 = id(scd41_co2).state;
+          Color c_co2 = (co2 < 800.0f) ? Color(46, 204, 113)
+                      : (co2 < 1200.0f) ? Color(241, 196, 15)
+                      : (co2 < 1600.0f) ? Color(230, 126, 34)
+                      : Color(231, 76, 60);
+          it.printf(cx, 158, id(font_gc_small), c_co2, TextAlign::CENTER, "CO2: %.0f ppm", co2);
+        }
+      } else if (!isnan(id(ha_weather_temp).state)) {
+        it.printf(cx, 148, id(font_gc_med), c_cyan, TextAlign::CENTER, "%+.0f°C", roundf(id(ha_weather_temp).state));
+      } else {
+        it.print(cx, 154, id(font_gc_small), c_muted, TextAlign::CENTER, "ONLINE");
+      }
 
 # =========================
-# Встроенный RGB LED (GPIO48)
+# Встроенный RGB LED (GPIO48) + Кольцо WS2812B 16 LED (GPIO18)
 # =========================
 light:
   - platform: esp32_rmt_led_strip
     rgb_order: GRB
     pin: GPIO48
     num_leds: 1
+    rmt_symbols: 48
     chipset: ws2812
     id: status_led
     name: "Status LED"
+
+  - platform: esp32_rmt_led_strip
+    rgb_order: GRB
+    pin: GPIO18
+    num_leds: 16
+    rmt_symbols: 96
+    max_refresh_rate: 25ms
+    chipset: ws2812
+    id: jarvis_ring
+    name: "Кольцо LED"
+    restore_mode: RESTORE_DEFAULT_ON
+    default_transition_length: 0s
+    effects:
+      - addressable_lambda:
+          name: "Джарвис (авто)"
+          update_interval: 50ms
+          lambda: |-
+            static float r_lvl = 0.0f;
+            static float r_ceil = 2800.0f;
+            const int n = it.size();
+            const uint32_t now_ms = millis();
+            const float t_s = (float)now_ms * 0.001f;
+
+            const int st = id(va_ui_state);
+            const bool alarm_on = id(timer_ringing) || (id(alarm_ringing_until_ms) > 0 && (int32_t)(id(alarm_ringing_until_ms) - now_ms) > 0);
+
+            // Night mode -> off unless user explicitly turned on ring nightlight
+            if (id(ha_night_mode).state && !id(ring_nightlight).state && st == 0 && !alarm_on) {
+              it.all() = Color(0, 0, 0);
+              return;
+            }
+            const bool is_announcing = (id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING);
+            const bool tts_live = id(announcement_meter)->is_active();
+            const bool is_speaking = (st != 1) && ((st == 3) || (id(tts_started) && (is_announcing || tts_live)));
+            const bool music_on = (st == 0) && !is_announcing && !tts_live && (id(yt_oled_active) || (id(ha_music_state).state == "playing"));
+
+            // 1. Timer / Alarm ringing -> fast red/amber spinning alert
+            if (alarm_on) {
+              bool flip = (((int)(t_s * 6.0f)) % 2 == 0);
+              float head = fmodf(t_s * 14.0f, (float)n);
+              for (int i = 0; i < n; i++) {
+                float d = fabsf((float)i - head);
+                if (d > n * 0.5f) d = n - d;
+                float k = (d < 3.0f) ? (1.0f - d / 3.0f) : 0.15f;
+                if (flip) it[i] = Color((uint8_t)(255 * k), (uint8_t)(30 * k), 0);
+                else it[i] = Color((uint8_t)(255 * k), (uint8_t)(140 * k), 0);
+              }
+              return;
+            }
+
+            // 2. Listening -> vivid cyan ring reacting to live mic energy + sweep
+            if (st == 1) {
+              float target = std::min(1.0f, std::max(0.0f, (float)id(mic_peak_window) / 2800.0f));
+              r_lvl += (target - r_lvl) * 0.45f;
+              float head = fmodf(t_s * 10.0f, (float)n);
+              for (int i = 0; i < n; i++) {
+                float d = fabsf((float)i - head);
+                if (d > n * 0.5f) d = n - d;
+                float arc = (d < 4.0f) ? (1.0f - d / 4.0f) : 0.0f;
+                float br = std::min(1.0f, 0.35f + 0.40f * r_lvl + 0.55f * arc);
+                it[i] = Color((uint8_t)(35 * br), (uint8_t)(220 * br), (uint8_t)(255 * br));
+              }
+              return;
+            }
+
+            // 3. Speaking -> hardware-DMA-synced PCM pulse matching the face's lip-sync!
+            if (is_speaking) {
+              float e = (float)id(announcement_meter)->current_level();
+              if (e > r_ceil) r_ceil = e;
+              else r_ceil = r_ceil * 0.985f + std::max(2600.0f, e) * 0.015f;
+              float target = (e > 220.0f) ? std::min(1.0f, (e - 220.0f) / std::max(1400.0f, r_ceil - 220.0f)) : 0.0f;
+              r_lvl += (target - r_lvl) * ((target > r_lvl) ? 0.65f : 0.35f);
+              float head = fmodf(t_s * 5.0f, (float)n);
+              for (int i = 0; i < n; i++) {
+                float d = fabsf((float)i - head);
+                if (d > n * 0.5f) d = n - d;
+                float w = 0.72f + 0.28f * cosf((float)i * 0.7854f + t_s * 3.5f);
+                float br = std::min(1.0f, (0.14f + 0.86f * r_lvl) * w);
+                it[i] = Color((uint8_t)(90 * br * r_lvl), (uint8_t)(215 * br), (uint8_t)(255 * br));
+              }
+              return;
+            }
+            r_lvl *= 0.8f;
+
+            // 4. Shazam radar -> dual violet/cyan spinning arcs
+            if (st == 5) {
+              float head = fmodf(t_s * 12.0f, (float)n);
+              float opp = fmodf(head + n * 0.5f, (float)n);
+              for (int i = 0; i < n; i++) {
+                float d1 = fabsf((float)i - head); if (d1 > n * 0.5f) d1 = n - d1;
+                float d2 = fabsf((float)i - opp); if (d2 > n * 0.5f) d2 = n - d2;
+                float k1 = (d1 < 3.5f) ? (1.0f - d1 / 3.5f) : 0.0f;
+                float k2 = (d2 < 3.5f) ? (1.0f - d2 / 3.5f) : 0.0f;
+                it[i] = Color((uint8_t)(180 * k1), (uint8_t)(215 * k2), (uint8_t)std::min(255.0f, 255 * (k1 + k2)));
+              }
+              return;
+            }
+
+            // 5. Thinking -> rotating amber comet
+            if (st == 2) {
+              float head = fmodf(t_s * 13.0f, (float)n);
+              for (int i = 0; i < n; i++) {
+                float dist = fmodf(head - (float)i + (float)n, (float)n);
+                float tail = (dist < 6.0f) ? (1.0f - dist / 6.0f) : 0.0f;
+                tail = tail * tail;
+                it[i] = Color((uint8_t)(255 * tail), (uint8_t)(145 * tail), 0);
+              }
+              return;
+            }
+
+            // 6. Error -> soft red pulse
+            if (st == 4) {
+              float p = 0.2f + 0.8f * (0.5f + 0.5f * sinf(t_s * 8.0f));
+              it.all() = Color((uint8_t)(255 * p), 0, 0);
+              return;
+            }
+
+            // 7. Music playing -> single-color clock-face shimmer (light 2/8, dark 4/10 swaying)
+            //    with an imperceptible ~20s-per-color gradient cycle through all hues (starts blue)
+            if (music_on) {
+              const float h = fmodf(220.0f + t_s * (360.0f / 160.0f), 360.0f);
+              const float hp = h / 60.0f;
+              const float f = hp - floorf(hp);
+              const float q_s = 1.0f;
+              // Base angle offset so peaks sit near 2 & 8 o'clock and troughs near 4 & 10 o'clock
+              const float sway = 0.90f * sinf(t_s * 0.65f);
+              for (int i = 0; i < n; i++) {
+                float theta = (float)i * (6.283185f / (float)n);
+                float shimmer = 0.5f + 0.5f * cosf(2.0f * (theta - 1.0472f - sway));
+                float v = 0.28f + 0.72f * shimmer;
+                float s = q_s - 0.18f * shimmer;
+                float p = v * (1.0f - s);
+                float q = v * (1.0f - s * f);
+                float u = v * (1.0f - s * (1.0f - f));
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                int sector = ((int)hp) % 6;
+                if (sector == 0)      { r = v; g = u; b = p; }
+                else if (sector == 1) { r = q; g = v; b = p; }
+                else if (sector == 2) { r = p; g = v; b = u; }
+                else if (sector == 3) { r = p; g = q; b = v; }
+                else if (sector == 4) { r = u; g = p; b = v; }
+                else                  { r = v; g = p; b = q; }
+                it[i] = Color((uint8_t)(r * 255.0f), (uint8_t)(g * 255.0f), (uint8_t)(b * 255.0f));
+              }
+              return;
+            }
+
+            // 8. Nightlight mode (explicit "ночник" / "режим ночника") -> steady constant warm light
+            if (id(ring_nightlight).state) {
+              it.all() = Color(255, 185, 110);
+              return;
+            }
+
+            // 9. Idle (including muted) -> OFF as requested
+            it.all() = Color(0, 0, 0);
+      - addressable_rainbow:
+          name: "Радуга"
+          speed: 12
+          width: 16
+      - addressable_scan:
+          name: "Бегущий огонь"
+          move_interval: 80ms
+          scan_width: 3
+      - pulse:
+          name: "Пульсация"
+          transition_length: 1s
+          update_interval: 1s
 
 # =========================
 # Громкость динамика (синхронизирована с media_player)
@@ -777,7 +1251,7 @@ number:
           if (id(boot_settled)) {
             id(vol_popup_until_ms) = millis() + 2200;
           }
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - if:
           condition:
             lambda: "return fabsf(id(va_media_player).volume - (x / 100.0f)) > 0.005f;"
@@ -791,10 +1265,10 @@ number:
     id: wake_cutoff
     icon: mdi:tune-vertical
     unit_of_measurement: "%"
-    min_value: 50
-    max_value: 96
+    min_value: 60
+    max_value: 98
     step: 1
-    initial_value: 78
+    initial_value: 92
     restore_value: true
     optimistic: true
     on_value:
@@ -805,11 +1279,23 @@ number:
 # =========================
 switch:
   - platform: template
+    name: "Ночник кольца"
+    id: ring_nightlight
+    icon: mdi:lamp
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - light.turn_on:
+          id: jarvis_ring
+          brightness: 55%
+          effect: "Джарвис (авто)"
+
+  - platform: template
     name: "Тихий отклик"
     id: quiet_wake
     icon: mdi:bell-sleep
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
+    restore_mode: RESTORE_DEFAULT_ON
 
   - platform: template
     name: "Mute Microphone"
@@ -849,9 +1335,9 @@ switch:
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
     on_turn_on:
-      - component.update: oled_display
+      - component.update: gc9a01_display
     on_turn_off:
-      - component.update: oled_display
+      - component.update: gc9a01_display
 
   - platform: template
     name: "Прерывание словом Стоп"
@@ -859,6 +1345,12 @@ switch:
     icon: mdi:hand-back-left-off
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - if:
+          condition:
+            lambda: "return id(va_ui_state) != 1;"
+          then:
+            - micro_wake_word.enable_model: wake_stop
     on_turn_off:
       - micro_wake_word.disable_model: wake_stop
 
@@ -904,6 +1396,39 @@ microphone:
           }
 
 sensor:
+  - platform: ld2410
+    ld2410_id: radar_ld2410
+    detection_distance:
+      name: "Расстояние (радар)"
+      id: radar_distance
+      filters:
+        - throttle: 5s
+        - delta: 5.0
+    moving_distance:
+      name: "Дистанция движения (радар)"
+      filters:
+        - throttle: 5s
+        - delta: 5.0
+    still_distance:
+      name: "Дистанция статики (радар)"
+      filters:
+        - throttle: 5s
+        - delta: 5.0
+
+  - platform: scd4x
+    i2c_id: bus_scd41
+    measurement_mode: single_shot
+    update_interval: 30s
+    co2:
+      name: "CO2 в комнате"
+      id: scd41_co2
+    temperature:
+      name: "Температура в комнате"
+      id: scd41_temp
+    humidity:
+      name: "Влажность в комнате"
+      id: scd41_humidity
+
   - platform: template
     name: "Уровень шума в комнате"
     id: ambient_noise_db
@@ -963,7 +1488,7 @@ speaker:
     channel: mono
     bits_per_sample: 16bit
     sample_rate: 48000
-    buffer_duration: 150ms
+    buffer_duration: 500ms
     timeout: 500ms
 
   - platform: mixer
@@ -976,9 +1501,13 @@ speaker:
       - id: media_mixing_input
         timeout: never
 
+  - platform: tts_meter
+    id: announcement_meter
+    output_speaker: announcement_mixing_input
+
   - platform: resampler
     id: announcement_resampling_input
-    output_speaker: announcement_mixing_input
+    output_speaker: announcement_meter
     task_stack_in_psram: true
     taps: 16
     filters: 16
@@ -1050,7 +1579,7 @@ media_player:
                       value: "false"
             - if:
                 condition:
-                  lambda: "return id(va_ui_state) == 3;"
+                  lambda: "return id(va_ui_state) == 3 && !id(announcement_meter)->is_active();"
                 then:
                   - globals.set:
                       id: va_ui_state
@@ -1058,7 +1587,7 @@ media_player:
                   - globals.set:
                       id: tts_started
                       value: "false"
-                  - component.update: oled_display
+                  - component.update: gc9a01_display
             - mixer_speaker.apply_ducking:
                 id: media_mixing_input
                 decibel_reduction: 0
@@ -1080,54 +1609,111 @@ micro_wake_word:
     microphone: va_mic
     gain_factor: 2
   stop_after_detection: false
+  vad:
+    probability_cutoff: 0.65
+    sliding_window_size: 4
   models:
     - id: wake_ru_jarvis
       model: models/ru_jarvis_mww.json
-      probability_cutoff: 0.78
-      sliding_window_size: 3
+      probability_cutoff: 0.92
+      sliding_window_size: 12
     - id: wake_hey_jarvis
       model: github://esphome/micro-wake-word-models/models/v2/hey_jarvis.json@main
     - id: wake_stop
-      model: models/stop.json
+      model: models/ru_stop_mww.json
       internal: true
-      probability_cutoff: 0.88
-      sliding_window_size: 6
+      probability_cutoff: 0.58
+      sliding_window_size: 3
 
   on_wake_word_detected:
     then:
       - if:
           condition:
-            lambda: 'return wake_word == "Stop" || wake_word == "stop";'
+            lambda: 'return wake_word == "Стоп" || wake_word == "Stop" || wake_word == "stop";'
           then:
-            - logger.log: "On-device STOP barge-in triggered!"
-            - script.execute: stop_timer_ringing
-            - media_player.stop:
-                id: va_media_player
-                announcement: true
-            - voice_assistant.stop:
-            - micro_wake_word.disable_model: wake_stop
             - if:
                 condition:
-                  lambda: "return !id(fallback_hey_jarvis).state;"
+                  lambda: 'return id(timer_ringing) || id(va).is_running() || id(va_ui_state) != 0 || id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING || id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING || id(yt_oled_active) || id(ha_music_state).state == "playing" || (id(alarm_ringing_until_ms) > 0 && (int32_t)(id(alarm_ringing_until_ms) - millis()) > 0);'
                 then:
-                  - micro_wake_word.disable_model: wake_hey_jarvis
-                  - micro_wake_word.enable_model: wake_ru_jarvis
+                  - logger.log: "On-device STOP triggered (speech/music/timer/alarm)!"
+                  - lambda: |-
+                      bool alarm_on = id(alarm_ringing_until_ms) > 0 && (int32_t)(id(alarm_ringing_until_ms) - millis()) > 0;
+                      bool announcing = id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_ANNOUNCING;
+                      bool playing = id(va_media_player).state == media_player::MEDIA_PLAYER_STATE_PLAYING;
+                      id(stop_needs_ha) = alarm_on || announcing || playing || id(yt_oled_active) || id(ha_music_state).state == "playing";
+                      id(alarm_ringing_until_ms) = 0;
+                  - mixer_speaker.apply_ducking:
+                      id: media_mixing_input
+                      decibel_reduction: 51
+                      duration: 0.01s
+                  - media_player.stop:
+                      id: va_media_player
+                      announcement: true
+                  - media_player.stop:
+                      id: va_media_player
+                      announcement: false
+                  - voice_assistant.stop:
+                  - script.stop: thinking_sound_delay
+                  - script.execute: stop_timer_ringing
+                  - globals.set:
+                      id: va_ui_state
+                      value: "0"
+                  - globals.set:
+                      id: tts_started
+                      value: "false"
+                  - component.update: gc9a01_display
+                  - light.turn_off: status_led
+                  - if:
+                      condition:
+                        lambda: 'return id(stop_needs_ha);'
+                      then:
+                        - homeassistant.service:
+                            service: conversation.process
+                            data:
+                              agent_id: conversation.dzharvis
+                              text: "стоп"
+                  - delay: 350ms
+                  - mixer_speaker.apply_ducking:
+                      id: media_mixing_input
+                      decibel_reduction: 0
+                      duration: 0.25s
+                  - micro_wake_word.start
                 else:
-                  - micro_wake_word.disable_model: wake_ru_jarvis
-                  - micro_wake_word.enable_model: wake_hey_jarvis
-            - light.turn_off: status_led
-            - delay: 250ms
-            - micro_wake_word.start
+                  - logger.log: "Ignored standalone STOP while idle"
+                  - micro_wake_word.start
           else:
             - if:
                 condition:
-                  lambda: "return id(timer_ringing);"
+                  lambda: "return id(timer_ringing) || (id(alarm_ringing_until_ms) > 0 && (int32_t)(id(alarm_ringing_until_ms) - millis()) > 0);"
                 then:
+                  - lambda: |-
+                      bool alarm_on = id(alarm_ringing_until_ms) > 0 && (int32_t)(id(alarm_ringing_until_ms) - millis()) > 0;
+                      id(stop_needs_ha) = alarm_on;
+                      id(alarm_ringing_until_ms) = 0;
                   - script.execute: stop_timer_ringing
+                  - media_player.stop:
+                      id: va_media_player
+                      announcement: true
+                  - if:
+                      condition:
+                        lambda: "return id(stop_needs_ha);"
+                      then:
+                        - homeassistant.service:
+                            service: conversation.process
+                            data:
+                              agent_id: conversation.dzharvis
+                              text: "стоп"
                   - delay: 100ms
                   - micro_wake_word.start
                 else:
                   - micro_wake_word.stop
+                  - globals.set:
+                      id: tts_started
+                      value: "false"
+                  - globals.set:
+                      id: va_ui_state
+                      value: "1"
+                  - component.update: gc9a01_display
                   - light.turn_on:
                       id: status_led
                       red: 0%
@@ -1211,7 +1797,7 @@ voice_assistant:
       - globals.set:
           id: va_ui_state
           value: "1"
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - mixer_speaker.apply_ducking:
           id: media_mixing_input
           decibel_reduction: 22
@@ -1228,8 +1814,16 @@ voice_assistant:
       - globals.set:
           id: va_ui_state
           value: "2"
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - script.execute: thinking_sound_delay
+      - if:
+          condition:
+            lambda: "return id(barge_in_stop).state;"
+          then:
+            - micro_wake_word.disable_model: wake_ru_jarvis
+            - micro_wake_word.disable_model: wake_hey_jarvis
+            - micro_wake_word.enable_model: wake_stop
+            - micro_wake_word.start
 
   on_tts_start:
     then:
@@ -1237,9 +1831,12 @@ voice_assistant:
           id: tts_started
           value: "true"
       - globals.set:
+          id: tts_peak_env
+          value: "0"
+      - globals.set:
           id: va_ui_state
           value: "3"
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - script.stop: thinking_sound_delay
       - if:
           condition:
@@ -1291,7 +1888,7 @@ voice_assistant:
       - lambda: |-
           id(active_timer_secs) = (int) timer.seconds_left;
           id(active_timer_name) = timer.name;
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - logger.log:
           format: "Timer started: %s (%lu s left)"
           args: ["timer.name.c_str()", "(unsigned long) timer.seconds_left"]
@@ -1303,7 +1900,7 @@ voice_assistant:
             id(active_timer_secs) = (int) timer.seconds_left;
             id(active_timer_name) = timer.name;
           }
-      - component.update: oled_display
+      - component.update: gc9a01_display
 
   on_timer_tick:
     then:
@@ -1318,7 +1915,7 @@ voice_assistant:
           }
           id(active_timer_secs) = min_s;
           id(active_timer_name) = tname;
-      - component.update: oled_display
+      - component.update: gc9a01_display
 
   on_timer_cancelled:
     then:
@@ -1326,7 +1923,7 @@ voice_assistant:
           id: active_timer_secs
           value: "-1"
       - script.execute: stop_timer_ringing
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - logger.log: "Timer cancelled"
 
   on_timer_finished:
@@ -1338,7 +1935,7 @@ voice_assistant:
       - globals.set:
           id: timer_ringing
           value: "true"
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - micro_wake_word.disable_model: wake_ru_jarvis
       - micro_wake_word.disable_model: wake_hey_jarvis
       - micro_wake_word.enable_model: wake_stop
@@ -1355,16 +1952,23 @@ voice_assistant:
             - globals.set:
                 id: va_ui_state
                 value: "0"
-            - component.update: oled_display
+            - component.update: gc9a01_display
       - wait_until:
           condition:
-            lambda: "return !id(va).is_running() && id(va_media_player).state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING;"
+            lambda: "return !id(va).is_running() && id(va_media_player).state != media_player::MEDIA_PLAYER_STATE_ANNOUNCING && !id(announcement_meter)->is_active();"
+          timeout: 60s
       - if:
           condition:
             lambda: "return !id(timer_ringing) && !id(va).is_running();"
           then:
             - light.turn_off: status_led
-      - micro_wake_word.disable_model: wake_stop
+      - if:
+          condition:
+            lambda: "return id(barge_in_stop).state;"
+          then:
+            - micro_wake_word.enable_model: wake_stop
+          else:
+            - micro_wake_word.disable_model: wake_stop
       - if:
           condition:
             lambda: "return !id(fallback_hey_jarvis).state;"
@@ -1376,7 +1980,7 @@ voice_assistant:
             - micro_wake_word.enable_model: wake_hey_jarvis
       - if:
           condition:
-            lambda: "return id(va_ui_state) != 1;"
+            lambda: "return id(va_ui_state) != 1 && !id(announcement_meter)->is_active();"
           then:
             - globals.set:
                 id: va_ui_state
@@ -1384,7 +1988,7 @@ voice_assistant:
             - globals.set:
                 id: tts_started
                 value: "false"
-            - component.update: oled_display
+            - component.update: gc9a01_display
       - if:
           condition:
             lambda: "return id(adaptive_vol_active) && !isnan(id(speaker_volume).state);"
@@ -1423,8 +2027,14 @@ voice_assistant:
       - globals.set:
           id: va_ui_state
           value: "4"
-      - component.update: oled_display
-      - micro_wake_word.disable_model: wake_stop
+      - component.update: gc9a01_display
+      - if:
+          condition:
+            lambda: "return id(barge_in_stop).state;"
+          then:
+            - micro_wake_word.enable_model: wake_stop
+          else:
+            - micro_wake_word.disable_model: wake_stop
       - if:
           condition:
             lambda: "return !id(fallback_hey_jarvis).state;"
@@ -1448,6 +2058,6 @@ voice_assistant:
       - globals.set:
           id: va_ui_state
           value: "0"
-      - component.update: oled_display
+      - component.update: gc9a01_display
       - light.turn_off: status_led
       - micro_wake_word.start

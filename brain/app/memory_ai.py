@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 
 import aiohttp
 
@@ -102,6 +103,17 @@ def _parse_json_block(raw: str) -> dict | None:
         return None
 
 
+_GEMINI_429_UNTIL: dict[str, float] = {}
+_GEMINI_UTILITY_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+)
+
+
 async def llm_generate_text(
     prompt: str,
     *,
@@ -119,13 +131,17 @@ async def llm_generate_text(
     connector = aiohttp.TCPConnector(force_close=True)
 
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        # 1. Google Gemini
+        # 1. Google Gemini (with per-model 429 cooldown so exhausted quotas fail over in 0ms)
         if gem_key:
-            gen_cfg: dict = {"maxOutputTokens": max_tokens, "temperature": temperature}
-            if json_mode:
-                gen_cfg["responseMimeType"] = "application/json"
-            payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": gen_cfg}
-            for model_name in ("gemini-3.5-flash-lite", "gemini-flash-lite-latest"):
+            now_m = time.monotonic()
+            for model_name in _GEMINI_UTILITY_MODELS:
+                if _GEMINI_429_UNTIL.get(model_name, 0.0) > now_m:
+                    continue
+                eff_max = max(max_tokens, 2048) if (json_mode and "lite" not in model_name) else max_tokens
+                gen_cfg: dict = {"maxOutputTokens": eff_max, "temperature": temperature}
+                if json_mode:
+                    gen_cfg["responseMimeType"] = "application/json"
+                payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": gen_cfg}
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gem_key}"
                 try:
                     async with session.post(
@@ -134,6 +150,10 @@ async def llm_generate_text(
                         proxy=proxy,
                         headers={"Content-Type": "application/json", "Connection": "close"},
                     ) as resp:
+                        if resp.status == 429:
+                            _GEMINI_429_UNTIL[model_name] = time.monotonic() + 180.0
+                            _LOGGER.warning("Gemini (%s) hit 429 quota, cooling down 180s and falling over", model_name)
+                            continue
                         if resp.status == 200:
                             data = await resp.json()
                             parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
@@ -227,7 +247,8 @@ async def extract_and_store_memory(
 
     prompt = (
         "Ты — модуль долговременной памяти домашнего ассистента Джарвис.\n"
-        "Проанализируй последнюю реплику пользователя (и ответ ассистента) и извлеки ТОЛЬКО реальные, устойчивые или полезные на будущее факты о пользователе.\n"
+        "Проанализируй последнюю реплику пользователя и извлеки ТОЛЬКО реальные, устойчивые или полезные на будущее факты О САМОМ ПОЛЬЗОВАТЕЛЕ.\n"
+        "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО сохранять технические утверждения из ответа Джарвиса (какие контейнеры, БД, сервисы, порты или параметры установлены на сервере) — извлекай факты ТОЛЬКО из слов пользователя!\n"
         "НЕ сохраняй одноразовые команды («включи свет», «погода сегодня»), пустую болтовню и то, что уже точно есть в профиле/памяти.\n\n"
         f"[Текущий профиль]:\n{prof_str}\n\n"
         f"[Последние факты (memories)]:\n{mem_str}\n\n"
@@ -240,6 +261,16 @@ async def extract_and_store_memory(
         "}\n"
         "Если запоминать нечего — верни {\"profile_updates\": [], \"add_facts\": [], \"forget_ids\": []}."
     )
+
+    u_low = u_clean.lower()
+    # Skip auto-memory pollution on plain playback requests ("включи ...", "поставь ..."),
+    # unless the user explicitly asks to remember something or states a preference.
+    if re.search(r"\b(?:включи|поставь|запусти|сыграй|вруби)\b", u_low) and not re.search(
+        r"\b(?:запомни|любим\w*|обожаю|нравится|я\s+слушаю)\b",
+        u_low,
+    ):
+        if re.search(r"(?:youtube\s+music|радио|включаю\s+на|продолжаю:)", a_clean.lower()):
+            return
 
     raw_txt = await llm_generate_text(prompt, json_mode=True, max_tokens=350, temperature=0.1, timeout_sec=8.0)
     parsed: dict | None = _parse_json_block(raw_txt) if raw_txt else None

@@ -21,7 +21,7 @@ try:
     from shazamio import Shazam
 except Exception:
     Shazam = None
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -52,6 +52,12 @@ from .ru_nlp import (
     parse_reminder_spec,
 )
 from .scheduler import DEFAULT_MEDIA_PLAYER, DEFAULT_SATELLITE, JarvisScheduler, next_morning_ts
+from .assistant_ext import (
+    get_local_docker_summary,
+    handle_fast_local_intent,
+    run_watchers_tick,
+    sync_knowledge_dir,
+)
 from .features_ext import (
     broadcast_tts_text,
     control_media_player,
@@ -59,6 +65,14 @@ from .features_ext import (
     create_voice_routine,
     get_intercom_clip,
     get_now_playing,
+    match_and_execute_phrase_routine,
+)
+from .ha_inspector import (
+    analyze_climate_trends,
+    get_offline_ignore_list,
+    handle_ha_insights_voice,
+    run_ha_tech_inspection,
+    save_offline_ignore_list,
 )
 from .server_inspector import inspect_remote_server, parse_server_intent
 from urllib.parse import quote as _url_quote
@@ -72,7 +86,9 @@ from .skills_engine import (
     match_and_execute_skill,
 )
 from .speaker_id import SpeakerIdentifier
+from .smart_turn import SmartTurnDetector
 from .tg_gateway import JarvisTelegramGateway
+from .vision_frigate import LAST_VISION_CTX_KEY, FrigateVisionBridge, set_cloud_vision_enabled
 from .wyoming_tee import AudioStatsTracker, start_wyoming_tee
 from .yt_music import VALID_VID_RE, yt_music
 
@@ -89,9 +105,12 @@ WYOMING_UPSTREAM_PORT = int(os.environ.get("WYOMING_UPSTREAM_PORT", "10305"))
 
 db = JarvisDB()
 speaker_id = SpeakerIdentifier()
-tracker = AudioStatsTracker(db=db, speaker_id=speaker_id)
+smart_turn = SmartTurnDetector()
+tracker = AudioStatsTracker(db=db, speaker_id=speaker_id, smart_turn=smart_turn)
 scheduler = JarvisScheduler(db)
 tg_gateway = JarvisTelegramGateway(scheduler)
+vision_bridge = FrigateVisionBridge(db, scheduler)
+scheduler.vision_bridge = vision_bridge
 _tee_server = None
 
 
@@ -99,8 +118,10 @@ _tee_server = None
 async def lifespan(app: FastAPI):
     global _tee_server
     speaker_id.start_background_warmup()
+    smart_turn.start_background_warmup()
     scheduler.start()
     tg_gateway.start()
+    vision_bridge.start()
     asyncio.create_task(backfill_missing_embeddings(db))
     try:
         _tee_server = await start_wyoming_tee(
@@ -109,6 +130,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         _LOGGER.warning("Wyoming tee failed to start: %s", e)
     yield
+    await vision_bridge.stop()
     await tg_gateway.stop()
     await scheduler.stop()
     if _tee_server:
@@ -161,27 +183,27 @@ class ProcessResponse(BaseModel):
 
 
 STOP_FOLLOWUP_RE = re.compile(
-    r"^(?:стоп(?:\s+стоп)?|стопэ|сто|отмена|отменить|спасибо|благодарю|вс[её]|хватит|отбой|пока|"
+    r"^(?:(?:стоп|stop)(?:[\s,.!?]+(?:стоп|stop))*|стопэ|сто|отмена|отменить|спасибо|благодарю|вс[её]|хватит|отбой|пока|"
     r"молчи|замолчи|помолчи|тихо|остановись|перестань|достаточно|заткнись|"
     r"хорошо|ок|ладно|понятно|нет\s+спасибо|ничего(?:\s+не\s+надо)?|забудь|"
-    r"(?:(?:вс[её]|ок|ладно|хорошо|ну)[\s,]+)*(?:спасибо|благодарю)[\s,]+(?:стоп|хватит|вс[её]|отбой|тихо)|"
-    r"(?:стоп|хватит|вс[её])[\s,]+(?:спасибо|хватит))[!?.]*$"
+    r"(?:(?:вс[её]|ок|ладно|хорошо|ну)[\s,]+)*(?:спасибо|благодарю)[\s,]+(?:стоп|stop|хватит|вс[её]|отбой|тихо)|"
+    r"(?:стоп|stop|хватит|вс[её])(?:[\s,.!?]+(?:спасибо|благодарю|хватит|вс[её]|отбой))+)[!?.]*$"
 )
 
-_STOP_CORE_RE = re.compile(
-    r"^(?:стоп(?:\s+стоп)?|стопэ|сто|отмена|отменить|хватит|отбой|молчи|замолчи|помолчи|тихо|остановись|перестань|достаточно|заткнись)$"
-)
+_STOP_TOKEN_PAT = r"(?:стоп|stop|стопэ|сто|отмена|отменить|хватит|отбой|молчи|замолчи|помолчи|тихо|остановись|перестань|достаточно|заткнись)"
+_STOP_CORE_RE = re.compile(rf"^{_STOP_TOKEN_PAT}(?:\s+{_STOP_TOKEN_PAT})*$")
 _STOP_CONTEXT_EXCLUDE_RE = re.compile(
     r"\b(таймер\w*|будильник\w*|свет\w*|подсветк\w*|лент\w*|телевизор\w*|кондиционер\w*|увлажнител\w*|пылесос\w*|музык\w*|радио|трек\w*|песн\w*|фильм\w*|истор\w*|сказк\w*)\b"
 )
 
 
 def _is_explicit_stop_phrase(t_clean: str) -> bool:
-    s = re.sub(r"[^\w\sа-яё]", " ", t_clean.lower()).strip()
+    s = re.sub(r"[^\w\sа-яёa-z]", " ", t_clean.lower()).strip()
+    s = re.sub(r"\bstop\b", "стоп", s)
     if not s or _STOP_CONTEXT_EXCLUDE_RE.search(s):
         return False
     stripped = re.sub(
-        r"\b(?:джарвис|пожалуйста|вс[её]|спасибо|благодарю|ладно|хорошо|ок|ну|да|ага)\b",
+        r"\b(?:джарвис|jarvis|пожалуйста|вс[её]|спасибо|благодарю|ладно|хорошо|ок|ну|да|ага)\b",
         " ",
         s,
     )
@@ -203,11 +225,25 @@ def _detect_whisper(text_low: str, whisper_enabled: bool) -> tuple[bool, float |
 
 
 def _handle_alarms(text_low: str, sat: str, mp: str) -> str | None:
-    if not re.search(r"\b(будильник\w*|разбуди)\b", text_low):
+    has_alarm_word = bool(re.search(r"\b(будильник\w*|разбуди)\b", text_low))
+    is_correction = bool(
+        re.search(r"\b(не\s+(?:в|на)\s+\S.+?\bа\s+(?:в|на|через)|перестав\w*|перенес\w*|исправ\w*|я\s+(?:же\s+)?(?:сказал|просил)\b)", text_low)
+    )
+    last_meta: dict = {}
+    raw_meta = db.get_setting("last_alarm_meta_json", "")
+    if raw_meta:
+        try:
+            d = json.loads(raw_meta)
+            if isinstance(d, dict) and (time.time() - float(d.get("ts") or 0)) <= 300.0:
+                last_meta = d
+        except Exception:
+            pass
+
+    if not has_alarm_word and not (is_correction and last_meta):
         return None
 
     # 1. List alarms
-    if re.search(r"\b(какие|список|покажи|проверь|есть\s+ли|во\s+сколько)\b", text_low):
+    if has_alarm_word and re.search(r"\b(какие|список|покажи|проверь|есть\s+ли|во\s+сколько)\b", text_low) and not is_correction:
         alarms = db.list_alarms(only_enabled=True)
         if not alarms:
             return "Активных будильников сейчас нет."
@@ -220,7 +256,7 @@ def _handle_alarms(text_low: str, sat: str, mp: str) -> str | None:
         return f"Сейчас стоят будильники: {'; '.join(parts)}."
 
     # 2. Delete / cancel alarm
-    if re.search(r"\b(отмен\w*|удал\w*|выключ\w*|убер\w*|сброс\w*|отключ\w*)\b", text_low):
+    if has_alarm_word and re.search(r"\b(отмен\w*|удал\w*|выключ\w*|убер\w*|сброс\w*|отключ\w*)\b", text_low) and not is_correction:
         if scheduler.dismiss_alarm():
             return random.choice(["Отключил будильник.", "Будильник выключен."])
         hhmm = extract_hhmm(text_low)
@@ -230,21 +266,46 @@ def _handle_alarms(text_low: str, sat: str, mp: str) -> str | None:
             return "Подходящих будильников не нашёл."
         return (f"Убрал будильник на {target_t}." if target_t else f"Удалил будильники, всего {cnt}.")
 
-    # 3. Create alarm (including optional music/radio wake-up)
+    # 3. Create or replace (correction) alarm (including optional music/radio wake-up)
     spec = parse_alarm_spec(text_low)
     if not spec:
+        if is_correction and not has_alarm_word:
+            return None
         return "На какое время поставить будильник?"
+
+    replaced_old = ""
+    if is_correction:
+        if last_meta.get("id"):
+            if db.delete_alarm_by_id(int(last_meta["id"])):
+                replaced_old = str(last_meta.get("time_hhmm") or "")
+        if not replaced_old:
+            active_now = db.list_alarms(only_enabled=True)
+            if active_now:
+                latest = max(active_now, key=lambda x: int(x.get("id") or 0))
+                if db.delete_alarm_by_id(int(latest["id"])):
+                    replaced_old = str(latest.get("time_hhmm") or "")
+
     mq = spec.get("media_query") or ""
     mt = spec.get("media_type") or ""
-    db.add_alarm(spec["time_hhmm"], spec["weekdays"], spec["label"], sat, mp, media_query=mq, media_type=mt)
+    aid = db.add_alarm(spec["time_hhmm"], spec["weekdays"], spec["label"], sat, mp, media_query=mq, media_type=mt)
+    db.set_setting(
+        "last_alarm_meta_json",
+        json.dumps({"id": aid, "time_hhmm": spec["time_hhmm"], "ts": time.time()}, ensure_ascii=False),
+    )
     wd_str = format_weekdays_ru(spec["weekdays"])
     lbl_str = f" с пометкой «{spec['label']}»" if spec["label"] else ""
+    if replaced_old:
+        if spec.get("relative_sec"):
+            return f"Убрал старый будильник на {replaced_old} и переставил через {format_duration_ru(spec['relative_sec'])} — на {spec['time_hhmm']}{lbl_str}."
+        return f"Убрал старый будильник на {replaced_old} и переставил на {spec['time_hhmm']}, {wd_str}{lbl_str}."
     if mq:
         kind = "радио " if mt == "radio" else ""
         return random.choice([
             f"Поставил музыкальный будильник на {spec['time_hhmm']}, {wd_str} — плавно включу {kind}«{mq}».",
             f"Готово, разбужу в {spec['time_hhmm']}, {wd_str} под {kind}«{mq}».",
         ])
+    if spec.get("relative_sec"):
+        return f"Готово, разбужу через {format_duration_ru(spec['relative_sec'])} — в {spec['time_hhmm']}{lbl_str}."
     return random.choice([
         f"Поставил будильник на {spec['time_hhmm']}, {wd_str}{lbl_str}.",
         f"Готово, разбужу в {spec['time_hhmm']}, {wd_str}{lbl_str}.",
@@ -391,7 +452,7 @@ def _handle_sleep_timer(text_low: str, mp: str, cur_vol: float | None) -> str | 
 
 
 async def _handle_night_mode(text_low: str) -> str | None:
-    if re.search(r"\b(что\s+(?:я\s+)?пропустил|пропущенн\w*\s+уведомлен\w*|ночн\w*\s+уведомлен\w*|что\s+приходило\s+ночью)\b", text_low):
+    if re.search(r"\b(ночн\w*\s+уведомлен\w*|что\s+приходило\s+ночью)\b", text_low):
         items = db.list_deferred_notifications(only_undelivered=True)
         if not items:
             return "За время тишины ничего нового не приходило."
@@ -533,6 +594,7 @@ def _handle_focus_mode(text_low: str, sat: str, mp: str) -> tuple[str, bool] | N
         was = scheduler.focus_remaining_sec() > 0
         db.set_setting("focus_until_ts", "0")
         db.set_setting("focus_label", "")
+        db.set_setting("focus_pomodoro", "")
         return (("Режим фокуса завершил, уведомления снова активны." if was else "Режим фокуса и так не запущен."), False)
 
     dur = parse_duration_seconds(text_low)
@@ -540,6 +602,7 @@ def _handle_focus_mode(text_low: str, sat: str, mp: str) -> tuple[str, bool] | N
         dur = 25 * 60  # Classic Pomodoro 25 min default
 
     wants_rain = bool(re.search(r"\b(дожд\w*|шум\w*)\b", text_low))
+    is_pomodoro = bool("помодор" in text_low and dur == 25 * 60)
     m_lbl = re.search(r"(?:для|на\s+тему|под)\s+([а-яёa-z0-9\s]{2,30})$", text_low)
     label = m_lbl.group(1).strip(" .!?") if m_lbl and "дожд" not in m_lbl.group(1) else ""
 
@@ -547,9 +610,23 @@ def _handle_focus_mode(text_low: str, sat: str, mp: str) -> tuple[str, bool] | N
     db.set_setting("focus_label", label)
     db.set_setting("focus_sat", sat)
     db.set_setting("focus_mp", mp)
+    db.set_setting("focus_pomodoro", "work" if is_pomodoro else "")
+    try:
+        asyncio.create_task(scheduler.push_oled_toast("ПОМОДОРО 25М" if is_pomodoro else "ФОКУС", 3000))
+    except RuntimeError:
+        pass
 
     lbl_s = f" («{label}»)" if label else ""
     rain_s = " и включаю тихий дождь" if wants_rain else ""
+    if is_pomodoro:
+        try:
+            asyncio.create_task(scheduler.prerender_f5_phrase("Помодоро завершён, сэр. Время пятиминутного перерыва."))
+        except RuntimeError:
+            pass
+        return (
+            f"Запустил Помодоро{lbl_s}: {format_duration_ru(dur)} работы, затем 5 минут перерыва{rain_s}. Лишние уведомления отложу.",
+            wants_rain,
+        )
     return (
         f"Включил режим фокуса{lbl_s} на {format_duration_ru(dur)} — лишние уведомления отложу{rain_s}. Продуктивной работы!",
         wants_rain,
@@ -564,9 +641,12 @@ def _handle_cinema_mode(text_low: str) -> tuple[str, str] | None:
         return None
     if re.search(r"\b(выключ\w*|отключ\w*|отмен\w*|закончили)\b", text_low):
         db.set_setting("cinema_mode", "0")
+        db.set_setting("cinema_mode_until_ts", "0")
         return ("Режим кино отключил, порог срабатывания вернул к обычному. Я на связи.", "off")
     db.set_setting("cinema_mode", "1")
-    return ("Включаю режим кино. Поднимаю порог срабатывания до 91%, приглушаю свет и откладываю уведомления.", "on")
+    db.set_setting("cinema_mode_until_ts", str(int(time.time() + 4 * 3600)))
+    c_cut = int(float(db.get_setting("wake_cinema_cutoff", "97") or 97))
+    return (f"Включаю режим кино на 4 часа. Поднимаю порог срабатывания до {c_cut}%, приглушаю свет и откладываю уведомления.", "on")
 
 
 def _normalize_habit_name(raw: str) -> str:
@@ -935,12 +1015,15 @@ async def ui_state() -> dict:
         "memories": mems,
         "memories_with_vectors": len(emb_ids),
         "pronunciations": prons,
+        "artist_aliases": db.list_artist_aliases(),
+        "backups": db.list_backups(),
+        "frigate_watches": db.list_frigate_watches(only_active=True),
         "alarms": db.list_alarms(only_enabled=True),
         "all_alarms": db.list_alarms(only_enabled=False),
         "reminders": rems,
         "scheduled_actions": acts,
         "deferred_notifications": db.list_deferred_notifications(only_undelivered=True),
-        "recent_turns": db.get_recent_turns(max_age_sec=86400, limit=25),
+        "recent_turns": db.get_recent_turns(max_age_sec=86400 * 3, limit=120),
         "skills": db.list_skills(),
         "routines": db.list_routines(),
         "liked_tracks": db.list_liked_tracks(limit=20),
@@ -1004,6 +1087,23 @@ def upsert_server_api(req: ManagedServerPayload, request: Request):
     return {"ok": True, "server": srv}
 
 
+@app.post("/api/servers/test")
+async def test_server_api(req: ManagedServerPayload, request: Request):
+    if not _is_pin_authenticated(request):
+        return JSONResponse({"ok": False, "error": "Требуется авторизация"}, status_code=401)
+    if not req.host.strip():
+        return JSONResponse({"ok": False, "error": "Укажите IP или домен сервера"}, status_code=400)
+    res = await inspect_remote_server(
+        req.host.strip(),
+        int(req.port or 22),
+        (req.username or "root").strip(),
+        req.secret or "",
+        req.auth_type or "password",
+        (req.name or req.host).strip(),
+    )
+    return res
+
+
 @app.delete("/api/servers/{srv_id}")
 def delete_server_api(srv_id: int, request: Request):
     if not _is_pin_authenticated(request):
@@ -1033,6 +1133,8 @@ class MediaControlPayload(BaseModel):
 class YtPlayPayload(BaseModel):
     query: str = ""
     entity_id: str | None = None
+    defer_after_tts: bool = False
+    satellite_entity_id: str | None = None
 
 
 class YtStopPayload(BaseModel):
@@ -1071,7 +1173,7 @@ async def api_media_control(req: MediaControlPayload) -> dict:
 
 
 @app.get("/media/yt/file/{video_id}.mp3")
-async def media_yt_file(video_id: str):
+async def media_yt_file(video_id: str, start: float = 0.0):
     if not VALID_VID_RE.match(video_id or ""):
         return Response(status_code=400, content="Invalid video_id")
     try:
@@ -1079,6 +1181,37 @@ async def media_yt_file(video_id: str):
     except Exception as e:
         _LOGGER.warning("media_yt_file failed for %s: %s", video_id, e)
         return Response(status_code=502, content=f"Audio fetch failed: {e}")
+    if start >= 3.0:
+        seek_s = round(float(start), 1)
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-ss", str(seek_s),
+            "-i", str(path),
+            "-vn", "-acodec", "copy",
+            "-f", "mp3", "pipe:1",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        async def _gen_seek():
+            try:
+                while proc.stdout is not None:
+                    chunk = await proc.stdout.read(8192)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        await proc.wait()
+                    except Exception:
+                        pass
+
+        return StreamingResponse(_gen_seek(), media_type="audio/mpeg")
     return FileResponse(str(path), media_type="audio/mpeg", filename=f"{video_id}.mp3")
 
 
@@ -1098,13 +1231,116 @@ async def media_yt_search(q: str = "", limit: int = 6) -> dict:
 @app.post("/media/yt/play")
 @app.post("/api/media/yt/play")
 async def media_yt_play(req: YtPlayPayload) -> dict:
-    return await yt_music.play_query(req.query, scheduler, db, entity_id=req.entity_id)
+    return await yt_music.play_query(
+        req.query,
+        scheduler,
+        db,
+        entity_id=req.entity_id,
+        defer_after_tts=req.defer_after_tts,
+        satellite_entity_id=req.satellite_entity_id,
+    )
+
+
+@app.post("/media/radio/play")
+@app.post("/api/media/radio/play")
+async def media_radio_play(req: YtPlayPayload) -> dict:
+    return await yt_music.play_radio(
+        req.query,
+        scheduler,
+        entity_id=req.entity_id,
+        defer_after_tts=req.defer_after_tts,
+        satellite_entity_id=req.satellite_entity_id,
+    )
+
+
+@app.get("/media/radio/stream/{radio_id}.mp3")
+async def media_radio_stream(radio_id: str):
+    if not VALID_VID_RE.match(radio_id or ""):
+        return Response(status_code=400, content="Invalid radio_id")
+    st = yt_music.get_radio_stream(radio_id)
+    if not st or not st.get("url"):
+        return Response(status_code=404, content="Radio station not active")
+    src_url = str(st["url"])
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+        "-user_agent", "VLC/3.0",
+        "-i", src_url,
+        "-vn", "-acodec", "libmp3lame", "-ar", "48000", "-ac", "1", "-ab", "128k",
+        "-f", "mp3", "pipe:1",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+    async def _gen():
+        try:
+            while proc.stdout is not None:
+                chunk = await proc.stdout.read(4096)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+
+    return StreamingResponse(_gen(), media_type="audio/mpeg")
+
+
+@app.post("/media/yt/queue")
+@app.post("/api/media/yt/queue")
+async def media_yt_queue(req: YtPlayPayload) -> dict:
+    return await yt_music.queue_query(req.query, scheduler, db, entity_id=req.entity_id)
+
+
+class MemorySearchPayload(BaseModel):
+    query: str = ""
+    limit: int = 6
+
+
+@app.post("/api/memory/search")
+async def api_memory_search(req: MemorySearchPayload) -> dict:
+    q = (req.query or "").strip()
+    lim = max(1, min(12, int(req.limit or 6)))
+    q_emb = await embed_text(q, timeout_sec=0.8) if len(q.split()) >= 2 else None
+    mems = db.search_memories(q, limit=lim, query_embedding=q_emb) if q else db.list_memories()[:lim]
+    notes = db.list_notes(only_unread=False)
+    q_low = q.lower()
+    matched_notes = [
+        {"recipient": n["recipient"], "text": n["text"], "read": bool(n["read"])}
+        for n in notes
+        if not q_low or q_low in n["text"].lower() or q_low in (n["recipient"] or "").lower()
+    ][:5]
+    turns = db.get_recent_turns(max_age_sec=86400.0, limit=12)
+    matched_turns = [
+        {"role": t["role"], "text": t["text"]}
+        for t in turns
+        if not q_low or any(w in t["text"].lower() for w in q_low.split() if len(w) >= 3)
+    ][-5:]
+    return {
+        "ok": True,
+        "memories": [m["fact"] for m in mems],
+        "notes": matched_notes,
+        "recent_turns": matched_turns,
+    }
 
 
 @app.post("/media/yt/next")
 @app.post("/api/media/yt/next")
 async def media_yt_next() -> dict:
     return await yt_music.play_next(scheduler, db)
+
+
+@app.post("/media/yt/restart")
+@app.post("/api/media/yt/restart")
+async def media_yt_restart() -> dict:
+    return await yt_music.play_restart(scheduler, db)
 
 
 @app.post("/media/yt/prev")
@@ -1133,9 +1369,15 @@ async def media_yt_pause() -> dict:
 
 @app.post("/media/yt/resume")
 @app.post("/api/media/yt/resume")
-async def media_yt_resume() -> dict:
-    yt_music.set_paused(False)
-    return {"ok": True, **yt_music.status()}
+async def media_yt_resume(req: YtPlayPayload | None = None) -> dict:
+    r = await yt_music.resume(
+        scheduler,
+        db,
+        entity_id=req.entity_id if req else None,
+        defer_after_tts=req.defer_after_tts if req else False,
+        satellite_entity_id=req.satellite_entity_id if req else None,
+    )
+    return {**yt_music.status(), **r}
 
 
 @app.post("/api/intercom/speak")
@@ -1201,9 +1443,53 @@ def api_toggle_routine(rid: int) -> dict:
     return {"ok": rt is not None, "routine": rt, "routines": db.list_routines()}
 
 
+@app.post("/api/routines/{rid}/run")
+async def api_run_routine(rid: int) -> dict:
+    rt = db.get_routine(rid)
+    if not rt:
+        return JSONResponse({"ok": False, "error": "Рутина не найдена"}, status_code=404)
+    res = await scheduler.execute_routine(rt)
+    return {**res, "routine": rt, "routines": db.list_routines()}
+
+
 @app.delete("/api/routines/{rid}")
 def api_delete_routine(rid: int) -> dict:
     return {"ok": db.delete_routine(rid), "routines": db.list_routines()}
+
+
+class HaIgnorePayload(BaseModel):
+    pattern: str = ""
+    action: str = "add"
+    patterns: list[str] | None = None
+
+
+@app.get("/api/ha/inspect")
+async def api_ha_inspect() -> dict:
+    return await run_ha_tech_inspection(db, scheduler)
+
+
+@app.post("/api/ha/ignore")
+async def api_ha_ignore(req: HaIgnorePayload) -> dict:
+    cur = get_offline_ignore_list(db)
+    if req.patterns is not None:
+        updated = save_offline_ignore_list(db, req.patterns)
+    elif req.action == "remove":
+        pat = req.pattern.strip().lower()
+        updated = save_offline_ignore_list(db, [p for p in cur if p != pat])
+    else:
+        pat = req.pattern.strip().lower()
+        updated = save_offline_ignore_list(db, cur + ([pat] if pat else []))
+    return {"ok": True, "patterns": updated}
+
+
+@app.get("/api/ha/climate")
+async def api_ha_climate(hours: int = 48, kind: str = "all") -> dict:
+    return await analyze_climate_trends(db, scheduler, hours=hours, focus_kind=kind)
+
+
+@app.get("/api/vision/absence_digest")
+async def api_vision_absence_digest(hours: int | None = None, camera: str = "") -> dict:
+    return await vision_bridge.build_absence_digest_ru(hours=hours, camera=camera or None)
 
 
 class VoiceEnrollPayload(BaseModel):
@@ -1229,15 +1515,15 @@ class TurnTelemetryPayload(BaseModel):
     total_ms: int = 0
 
 
-def _build_analytics_payload() -> dict:
+def _build_analytics_payload(events_limit: int = 200) -> dict:
     age_sec = round(time.time() - tracker.last_updated, 1) if tracker.last_updated else None
     try:
-        thr = float(db.get_setting("speaker_match_threshold", "0.56") or 0.56)
+        thr = float(db.get_setting("speaker_match_threshold", "0.46") or 0.46)
     except ValueError:
-        thr = 0.56
+        thr = 0.46
     return {
         "ok": True,
-        "events": db.list_voice_events(limit=50),
+        "events": db.list_voice_events(limit=events_limit),
         "noise_history": db.list_noise_samples(hours=24),
         "voice_profiles": db.list_voice_profiles(include_embedding=False),
         "guest_guard": db.get_setting("guest_guard", "1") == "1",
@@ -1255,17 +1541,17 @@ def _build_analytics_payload() -> dict:
             "enabled": db.get_setting("adaptive_wake_enabled", "1") == "1",
             "playing": scheduler.is_music_playing,
             "active_cutoff": scheduler.current_wake_cutoff,
-            "base_cutoff": int(float(db.get_setting("wake_base_cutoff", "86") or 86)),
-            "music_cutoff": int(float(db.get_setting("wake_music_cutoff", "80") or 80)),
+            "base_cutoff": int(float(db.get_setting("wake_base_cutoff", "92") or 92)),
+            "music_cutoff": int(float(db.get_setting("wake_music_cutoff", "86") or 86)),
         },
     }
 
 
 @app.get("/api/analytics")
-def api_get_analytics(request: Request) -> dict:
+def api_get_analytics(request: Request, limit: int = 200) -> dict:
     if not _is_pin_authenticated(request):
         return JSONResponse({"ok": False, "error": "Требуется авторизация"}, status_code=401)
-    return _build_analytics_payload()
+    return _build_analytics_payload(events_limit=limit)
 
 
 @app.post("/api/voice-profiles/enroll")
@@ -1310,9 +1596,9 @@ def api_adaptive_wake(req: AdaptiveWakePayload, request: Request):
     if req.enabled is not None:
         db.set_setting("adaptive_wake_enabled", "1" if req.enabled else "0")
     if req.base_cutoff is not None:
-        db.set_setting("wake_base_cutoff", str(max(50, min(95, int(req.base_cutoff)))))
+        db.set_setting("wake_base_cutoff", str(max(55, min(98, int(req.base_cutoff)))))
     if req.music_cutoff is not None:
-        db.set_setting("wake_music_cutoff", str(max(50, min(90, int(req.music_cutoff)))))
+        db.set_setting("wake_music_cutoff", str(max(55, min(95, int(req.music_cutoff)))))
     scheduler._last_adaptive_cutoff = None
     return _build_analytics_payload()
 
@@ -1357,6 +1643,7 @@ async def ui_set_modes(req: UiModesRequest) -> dict:
 
     if req.cinema_mode is not None:
         db.set_setting("cinema_mode", "1" if req.cinema_mode else "0")
+        db.set_setting("cinema_mode_until_ts", str(int(time.time() + 4 * 3600)) if req.cinema_mode else "0")
         if req.cinema_mode:
             db.set_setting("dnd_off_override", "0")
 
@@ -1817,6 +2104,84 @@ async def media_imagine_api(req: ImaginePayload) -> dict:
 
 
 @app.post("/ui/pronunciations")
+class ArtistAliasPayload(BaseModel):
+    alias_text: str
+    canonical_artist: str
+
+
+@app.get("/api/ui/artist_aliases")
+async def api_list_artist_aliases() -> dict:
+    return {"ok": True, "aliases": db.list_artist_aliases()}
+
+
+@app.post("/api/ui/artist_aliases")
+async def api_upsert_artist_alias(req: ArtistAliasPayload) -> dict:
+    row = db.upsert_artist_alias(req.alias_text, req.canonical_artist)
+    if not row:
+        return JSONResponse({"ok": False, "error": "Укажите алиас и исполнителя"}, status_code=400)
+    return {"ok": True, "alias": row, "aliases": db.list_artist_aliases()}
+
+
+@app.delete("/api/ui/artist_aliases/{alias_id}")
+async def api_delete_artist_alias(alias_id: int) -> dict:
+    ok = db.delete_artist_alias(alias_id)
+    return {"ok": ok, "aliases": db.list_artist_aliases()}
+
+
+class FrigateWatchPayload(BaseModel):
+    label: str = "person"
+    camera: str = ""
+    message: str = ""
+    hours: float = 6.0
+    notify_voice: bool = True
+    notify_tg: bool = True
+
+
+@app.get("/api/vision/watches")
+async def api_list_frigate_watches() -> dict:
+    return {"ok": True, "watches": db.list_frigate_watches(only_active=True)}
+
+
+@app.post("/api/vision/watches")
+async def api_add_frigate_watch(req: FrigateWatchPayload) -> dict:
+    w = db.add_frigate_watch(
+        label=req.label,
+        camera=req.camera,
+        message=req.message,
+        hours=req.hours,
+        notify_voice=req.notify_voice,
+        notify_tg=req.notify_tg,
+    )
+    return {"ok": True, "watch": w, "watches": db.list_frigate_watches(only_active=True)}
+
+
+@app.delete("/api/vision/watches/{watch_id}")
+async def api_delete_frigate_watch(watch_id: int) -> dict:
+    ok = db.delete_frigate_watch(watch_id)
+    return {"ok": ok, "watches": db.list_frigate_watches(only_active=True)}
+
+
+@app.get("/api/ui/backups")
+async def api_list_backups() -> dict:
+    return {"ok": True, "backups": db.list_backups()}
+
+
+@app.post("/api/ui/backups/create")
+async def api_create_backup() -> dict:
+    info = await asyncio.to_thread(db.create_backup)
+    return {"ok": True, "backup": info, "backups": db.list_backups()}
+
+
+@app.get("/api/ui/backups/download/{filename}")
+async def api_download_backup(filename: str):
+    if not re.fullmatch(r"jarvis_backup_\d{8}_\d{6}\.db", filename or ""):
+        return Response(status_code=400, content="Invalid backup filename")
+    path = os.path.join("/data/backups", filename)
+    if not os.path.isfile(path):
+        return Response(status_code=404, content="Backup not found")
+    return FileResponse(path, media_type="application/octet-stream", filename=filename)
+
+
 @app.post("/api/ui/pronunciations")
 async def ui_pron_add(req: PronunciationPayload) -> dict:
     try:
@@ -1878,11 +2243,9 @@ async def ingest_memory_api(req: MemoryIngestRequest) -> dict:
     if req.source == "voice":
         existing_voices = db.list_voice_profiles(include_embedding=False)
         if existing_voices:
-            _, sp_role, sp_score = await tracker.get_recent_speaker(max_age_sec=35.0)
+            _, sp_role, _sp_score = await tracker.get_recent_speaker(max_age_sec=35.0)
             if sp_role == "guest":
                 allow_extract = False
-                if sp_score is not None and sp_score < 0.45:
-                    allow_turn = False
     asyncio.create_task(
         extract_and_store_memory(
             req.user_text,
@@ -1915,11 +2278,93 @@ def config_telegram_api(req: TelegramConfigRequest) -> dict:
     return {"configured": bool(req.bot_token.strip() and req.chat_id.strip())}
 
 
+class TelegramImageSearchRequest(BaseModel):
+    query: str
+    caption: str = ""
+
+
 @app.post("/telegram/send")
 @app.post("/api/telegram/send")
 async def send_telegram_api(req: TelegramSendRequest) -> dict:
     ok, reason = await scheduler.send_telegram(req.text)
     return {"sent": ok, "reason": reason}
+
+
+@app.post("/telegram/send_image")
+@app.post("/api/telegram/send_image")
+async def send_telegram_image_api(req: TelegramImageSearchRequest) -> dict:
+    q = (req.query or "").strip()
+    if not q:
+        return {"sent": False, "reason": "empty_query"}
+    searx_url = (db.get_setting("searxng_url") or "http://127.0.0.1:8080").strip().rstrip("/")
+    proxy_url = (db.get_setting("proxy_url") or GEMINI_PROXY or "").strip()
+    if db.get_setting("proxy_mode", "external") == "direct":
+        proxy_url = ""
+
+    img_results: list[dict] = []
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6.0)) as sess:
+            async with sess.get(
+                f"{searx_url}/search",
+                params={"q": q, "categories": "images", "format": "json"},
+                headers={"User-Agent": "Mozilla/5.0 Jarvis/1.0"},
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    img_results = [r for r in (data.get("results") or []) if isinstance(r, dict) and r.get("img_src")]
+    except Exception as e:
+        _LOGGER.warning("SearXNG image search err (%s): %s", q, e)
+
+    if not img_results:
+        return {"sent": False, "reason": "no_images_found"}
+
+    img_bytes: bytes | None = None
+    picked_title = ""
+    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    async def _try_fetch_item(sess: aiohttp.ClientSession, item: dict, px: str | None) -> tuple[bytes, str] | None:
+        src = str(item.get("img_src") or "").strip()
+        if not src.startswith("http"):
+            return None
+        try:
+            async with sess.get(src, proxy=px, headers=hdrs, timeout=aiohttp.ClientTimeout(total=4.0)) as r:
+                if r.status == 200:
+                    ct = (r.headers.get("Content-Type") or "").lower()
+                    raw = await r.read()
+                    if 4000 <= len(raw) <= 10 * 1024 * 1024 and ("image" in ct or src.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))):
+                        if "webp" in ct or src.lower().endswith(".webp"):
+                            p = await asyncio.create_subprocess_exec(
+                                "ffmpeg", "-y", "-i", "pipe:0", "-f", "mjpeg", "pipe:1",
+                                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                            )
+                            conv, _ = await asyncio.wait_for(p.communicate(raw), timeout=5.0)
+                            if conv and len(conv) > 2000:
+                                raw = conv
+                        return raw, str(item.get("title") or q).strip()[:120]
+        except Exception:
+            pass
+        return None
+
+    async with aiohttp.ClientSession() as sess:
+        # Fetch top SearXNG candidates in parallel, but pick the HIGHEST-RANKED valid image (index 0, 1, ...)
+        # rather than racing as_completed (which let unrelated lower-ranked CDN images win on latency).
+        px_order = [proxy_url, None] if proxy_url else [None]
+        for px in px_order:
+            tasks = [asyncio.create_task(_try_fetch_item(sess, it, px)) for it in img_results[:6]]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for got in results:
+                if isinstance(got, tuple) and len(got) == 2 and got[0]:
+                    img_bytes, picked_title = got
+                    break
+            if img_bytes:
+                break
+
+    if not img_bytes:
+        return {"sent": False, "reason": "image_download_failed"}
+
+    cap = (req.caption or picked_title or q)[:900]
+    ok, reason = await scheduler.send_telegram_photo(img_bytes, caption=cap, filename="jarvis_photo.jpg")
+    return {"sent": ok, "reason": reason, "title": picked_title}
 
 
 @app.post("/dnd/flush")
@@ -1969,7 +2414,14 @@ async def save_settings_api(request: Request):
     if not _is_pin_authenticated(request):
         return JSONResponse({"ok": False, "error": "Требуется авторизация"}, status_code=401)
     payload = await request.json()
-    updated = save_public_settings(db, payload if isinstance(payload, dict) else {})
+    p_dict = payload if isinstance(payload, dict) else {}
+    old_mqtt_h = db.get_setting("mqtt_host", "")
+    old_mqtt_p = db.get_setting("mqtt_port", "")
+    updated = save_public_settings(db, p_dict)
+    if "camera_cloud_vision" in p_dict:
+        await set_cloud_vision_enabled(db, scheduler, bool(p_dict["camera_cloud_vision"]))
+    if db.get_setting("mqtt_host", "") != old_mqtt_h or db.get_setting("mqtt_port", "") != old_mqtt_p:
+        await vision_bridge.restart_mqtt()
     return {"ok": True, "settings": updated}
 
 
@@ -2195,6 +2647,63 @@ def dismiss_alarm() -> dict:
     return {"was_ringing": scheduler.dismiss_alarm()}
 
 
+class VisionInspectRequest(BaseModel):
+    action: str = "analyze_frame"
+    question: str = ""
+    camera: str = ""
+    enabled: bool = True
+
+
+@app.get("/api/vision/status")
+async def vision_status(camera: str = "") -> dict:
+    return await vision_bridge.get_live_status(camera=camera or None)
+
+
+@app.get("/api/vision/snapshot.jpg")
+async def vision_snapshot(camera: str = ""):
+    img_bytes, _ = await vision_bridge.fetch_snapshot(camera=camera or None, full_res=True)
+    if not img_bytes:
+        return JSONResponse({"ok": False, "error": "Snapshot unavailable"}, status_code=503)
+    return Response(
+        content=img_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
+@app.post("/api/vision/inspect")
+async def vision_inspect(req: VisionInspectRequest) -> dict:
+    act = (req.action or "analyze_frame").strip().lower()
+    cam = (req.camera or "").strip() or None
+    if act == "local_status":
+        speech = await vision_bridge.format_local_status_ru(camera=cam)
+        return {"ok": True, "speech": speech}
+    if act == "send_telegram":
+        return await vision_bridge.send_snapshot_to_telegram(
+            camera=cam,
+            caption=req.question,
+        )
+    if act == "search_events":
+        return await vision_bridge.search_events_ru(req.question or "person")
+    if act == "visit_history":
+        return await vision_bridge.get_visit_history_ru(hours=16, camera=cam)
+    if act == "set_privacy":
+        await set_cloud_vision_enabled(db, scheduler, bool(req.enabled))
+        return {
+            "ok": True,
+            "cloud_vision_enabled": bool(req.enabled),
+            "speech": "Облачный взгляд включён." if req.enabled else "Глаза закрыты, облако заблокировано.",
+        }
+    return await vision_bridge.analyze_live_frame(req.question, camera=cam)
+
+
+_LAST_OWNER_MATCH: tuple[str, float] | None = None
+_EMBED_CACHE: dict[str, tuple[float, list[float] | None]] = {}
+_MEM_RECALL_RE = re.compile(
+    r"\b(?:вспомн\w*|помни\w*|запомн\w*|говор\w*|любит|нрав\w*|предпочита\w*|куда\s+я|где\s+я|когда\s+я|как\s+зовут|мо[йяеё]|моего|моей)\b"
+)
+
+
 @app.post("/process", response_model=ProcessResponse)
 async def process_query(req: ProcessRequest) -> ProcessResponse:
     t0 = time.monotonic()
@@ -2202,13 +2711,15 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
     mp = req.media_player_entity or DEFAULT_MEDIA_PLAYER
     t_clean = req.text.lower().strip(" .!?")
     is_whisper, rms = _detect_whisper(t_clean, req.whisper_mode_enabled)
-    sp_name, sp_role, sp_score = await tracker.get_recent_speaker(max_age_sec=15.0)
+    # Kick off speaker ID lookup immediately; run embedding lookup concurrently below when needed
+    sp_task = asyncio.create_task(tracker.get_recent_speaker(max_age_sec=15.0))
     night_active = scheduler.is_night_active()
     cinema_active = scheduler.is_cinema_active()
     unread_notes = len(db.list_notes(only_unread=True))
+    sp_name, sp_role, sp_score = await sp_task
 
-    # Effective Follow-Up state (auto-paused when TV is on or cinema mode active)
-    follow_up_active = bool(req.follow_up_enabled and not req.tv_on and not cinema_active)
+    # Effective Follow-Up state (auto-paused only when explicit cinema mode is active)
+    follow_up_active = bool(req.follow_up_enabled and not cinema_active and not req.has_active_media)
 
     def _resp(
         handled: bool = False,
@@ -2266,7 +2777,13 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         )
 
     # 1. Dismiss ringing alarm on stop words (trigger morning briefing if 05:00-11:59)
-    if scheduler.is_alarm_ringing and STOP_FOLLOWUP_RE.match(t_clean):
+    if scheduler.is_alarm_ringing and (
+        STOP_FOLLOWUP_RE.match(t_clean)
+        or re.search(
+            r"\b(?:стоп\w*|хватит|отбой|тихо|молч\w*|замолч\w*|заткн\w*|выключ\w*|отключ\w*|убер\w*|останов\w*|сброс\w*)\b",
+            t_clean,
+        )
+    ):
         scheduler.dismiss_alarm()
         now_dt = datetime.now()
         is_morning = 5 <= now_dt.hour < 12
@@ -2292,15 +2809,63 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
                 _LOGGER.info("Self-echo ignored (overlap=%.2f): %s", _overlap, req.text)
                 return _resp(handled=True, speech="", silent_close=True, cont=False)
 
-    # 2. Immediate silent close on stop/cancel phrases (both follow-up and fresh triggers)
+    # 2. Immediate silent close on stop/cancel phrases (remember long reply ONLY when no media was playing)
     if _is_explicit_stop_phrase(t_clean):
+        if not req.has_active_media and not yt_music.active:
+            try:
+                rec_stop = db.get_recent_turns(max_age_sec=90.0, limit=2)
+                if rec_stop and rec_stop[-1].get("role") == "model":
+                    last_m = str(rec_stop[-1].get("text") or "").strip()
+                    if len(last_m) >= 75:
+                        db.set_setting("interrupted_speech_json", json.dumps({"text": last_m, "ts": time.time()}))
+            except Exception:
+                pass
         if not req.has_active_media:
             return _resp(handled=True, speech="", silent_close=True, cont=False)
         # Active media is running: let HA stop it silently without follow-up listening
         follow_up_active = False
 
+    # 2a. Resume interrupted reply ("договори", "продолжай" when no media is paused or recently stopped)
+    if re.fullmatch(
+        r"(?:джарвис\s+)?(?:договори|дочитай|что\s+(?:там\s+)?дальше|продолжай(?:\s+(?:говорить|читать))?|продолжи(?:\s+(?:говорить|читать))?)[!?.]*",
+        t_clean,
+    ):
+        explicit_talk_resume = bool(re.search(r"договори|дочитай|дальше|говорить|читать", t_clean))
+        if explicit_talk_resume or (not req.has_active_media and not yt_music.can_resume()):
+            raw_int = db.get_setting("interrupted_speech_json", "")
+            if raw_int:
+                try:
+                    info = json.loads(raw_int)
+                    if isinstance(info, dict) and (time.time() - float(info.get("ts") or 0)) <= 180.0:
+                        full_txt = str(info.get("text") or "").strip()
+                        db.set_setting("interrupted_speech_json", "")
+                        if full_txt:
+                            sents = [s.strip() for s in re.split(r"(?<=[.!?…])\s+", full_txt) if s.strip()]
+                            tail = " ".join(sents[1:]) if len(sents) >= 2 else full_txt
+                            return _resp(
+                                handled=True,
+                                speech=f"Продолжаю. {tail}",
+                                cont=follow_up_active,
+                                route="resume_interrupted",
+                            )
+                except Exception:
+                    pass
+
     # 2b. Speaker ID commands & Guest security gate
     existing_voices = db.list_voice_profiles(include_embedding=False)
+    global _LAST_OWNER_MATCH
+    if sp_role == "owner" and sp_name and (sp_score or 0.0) >= 0.46:
+        _LAST_OWNER_MATCH = (sp_name, time.time())
+    elif (
+        sp_role == "guest"
+        and sp_score is not None
+        and sp_score >= 0.34
+        and _LAST_OWNER_MATCH is not None
+        and (time.time() - _LAST_OWNER_MATCH[1]) <= 120.0
+    ):
+        # Owner spoke confidently within the last 2 min; avoid false guest downgrade on a brief/quiet follow-up
+        sp_name = _LAST_OWNER_MATCH[0]
+        sp_role = "owner"
     if re.search(r"\b(кто\s+(?:сейчас\s+)?говорит|узна[её]шь\s+(?:мой\s+)?голос|чей\s+это\s+голос)\b", t_clean):
         if not existing_voices:
             return _resp(
@@ -2328,27 +2893,200 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         return _resp(handled=True, speech=f"Запомнил голос: {prof['name']} (образцов: {prof['samples_count']}).", cont=follow_up_active)
 
     if existing_voices and sp_role == "guest" and db.get_setting("guest_guard", "1") == "1":
-        if re.search(r"\b(сервер\w*|хост\w*|ssh|логин|пароль|(?:выключ|отключ|сним)\w*\s+охран\w*|удал\w*\s+(?:правил|рутин|навык|память))\b", t_clean):
+        if re.search(
+            r"\b(ssh|логин\w*|парол\w*|секрет\w*|ключ\w*|"
+            r"(?:перезагруз|выключ|отключ|рестарт|останов|удал|сним|перенастро)\w*\s+(?:сервер\w*|хост\w*|охран\w*|правил\w*|рутин\w*|навык\w*|память)|"
+            r"(?:выключ|отключ|сним)\w*\s+охран\w*|удал\w*\s+(?:правил|рутин|навык|память))\b",
+            t_clean,
+        ):
             return _resp(handled=True, speech="Извините, эта команда доступна только владельцу.", route="guest_blocked", cont=False)
 
-    # 2c. TV / Series dialogue chatter guard (protects both fresh triggers and follow-up listening when TV is on)
+    # 2b-fast. Instant 0-LLM local intents (time, date, rates, shopping, expenses, knowledge RAG, watchers, DevOps, home digest)
+    _ext_res = await handle_fast_local_intent(
+        req.text,
+        t_clean,
+        db,
+        scheduler,
+        sp_name=sp_name,
+        sp_role=sp_role,
+        follow_up_active=follow_up_active,
+        conversation_id=req.conversation_id or "",
+    )
+    if _ext_res is not None:
+        return _resp(
+            handled=True,
+            speech=_ext_res["speech"],
+            cont=bool(_ext_res.get("cont", follow_up_active)),
+            route=str(_ext_res.get("route") or "assistant_ext"),
+        )
+
+    # 2c. TV / Series dialogue chatter guard (protects follow-up and cinema mode from TV background chatter)
     if existing_voices and sp_role == "guest" and sp_score is not None:
+        t_norm_ch = t_clean.replace("ё", "е")
         is_direct_ctrl = bool(
             _is_explicit_stop_phrase(t_clean)
             or STOP_FOLLOWUP_RE.match(t_clean)
-            or re.search(r"\b(режим\w*\s+(?:кино|сериал\w*)|выключ\w*\s+свет|включ\w*\s+свет|тише|громче|стоп)\b", t_clean)
+            or re.search(
+                r"\b(режим\w*\s+(?:кино|сериал\w*)|(?:включ|выключ|отключ)\w*\s+(?:свет|подсветк\w*|камер\w*|зрен\w*)|"
+                r"тише|громче|громкость|стоп|stop|закрой\s+глаза|открой\s+глаза|"
+                r"(?:включ|постав|запуст|зада|расскаж|найди)\w*\s+(?:\S+\s+){0,5}\S+$|"
+                r"(?:посмотр\w*|глян\w*)\s+(?:в\s+камер\w*|на\s+камер\w*|на\s+стол|что\s+(?:на|в))|"
+                r"следи\s+за\s+столом|смотри\s+за\s+столом|хватит\s+смотреть|"
+                r"(?:что[\s\-]?нибудь\s+)?похож(?:ее|ую)\s*(?:музык\w*|трек\w*)?|в\s+таком\s+же\s+(?:духе|стиле)|"
+                r"что\s+(?:ты\s+)?(?:сейчас\s+)?видишь|что\s+я\s+пропустил\w*|кто\s+(?:сейчас\s+)?(?:в\s+кадре|перед\s+камерой|перед\s+тобой|передо\s+мной|в\s+комнате|там)|"
+                r"(?:пришл|скин|отправ|вышл|перешл)\w*.*(?:фото\w*|снимок|снимк\w*|кадр\w*))\b",
+                t_norm_ch,
+            )
         )
-        score_thr = 0.38 if req.is_follow_up else 0.44
-        if not is_direct_ctrl and (cinema_active or req.tv_on):
-            if sp_score < score_thr and "джарвис" not in t_clean:
-                _LOGGER.info("Cinema/TV background chatter ignored (score=%.3f, fu=%s): %s", sp_score, req.is_follow_up, req.text)
+        # In follow-up (open mic without wake word) require higher speaker confidence in cinema/TV/music mode;
+        # outside media mode keep threshold moderate so normal user replies at room distance aren't dropped.
+        score_thr = (0.36 if cinema_active else 0.28) if req.is_follow_up else (0.34 if cinema_active else 0.22)
+        if not is_direct_ctrl and (cinema_active or req.tv_on or req.has_active_media):
+            if sp_score < score_thr and "джарвис" not in t_norm_ch:
+                _LOGGER.info("Background media/TV chatter ignored (score=%.3f, fu=%s, media=%s): %s", sp_score, req.is_follow_up, req.has_active_media, req.text)
                 return _resp(handled=True, speech="", route="tv_chatter_ignored", silent_close=True, cont=False)
+
+    # 2c-0 & 2c-1 (ALL speakers, including owner!): quiet music-bleed guard + Alice-style addressee detection
+    _t_norm_addr = t_clean.replace("ё", "е")
+    _is_direct_addr = bool(
+        _is_explicit_stop_phrase(t_clean)
+        or STOP_FOLLOWUP_RE.match(t_clean)
+        or re.search(
+            r"\b(режим\w*\s+(?:кино|сериал\w*)|(?:включ|выключ|отключ|постав|запуст|выруб)\w*\s+\S+|"
+            r"тише|потише|громче|погромче|убав\w*|прибав\w*|громкость|переключ\w*|следующ\w*|предыдущ\w*|дальше|назад|сначала|заново|скип|пауз\w*|продолж\w*|стоп|stop|"
+            r"закрой\s+глаза|открой\s+глаза|таймер\w*|будильник\w*|напомн\w*|заметк\w*|"
+            r"(?:пришл|скин|отправ|вышл|перешл)\w*.*(?:фото\w*|снимок|кадр\w*|адрес|парол|список)|"
+            r"посмотр\w*|глян\w*|кто\s+(?:в\s+кадре|там|перед)|что\s+ты\s+видишь|"
+            r"погод\w*|температур\w*|прогноз\w*|врем\w*|котор\w*\s+час|анекдот\w*|шутк\w*|новост\w*|курс\w*|дату|число|какой\s+день|"
+            r"расскаж\w*|подскаж\w*|скаж\w*|объясн\w*|посовету\w*|напомни\w*|"
+            r"я\s+дома|мы\s+дома|я\s+приш[ее]л|я\s+вернулс\w*|я\s+ухожу|спокойной\s+ночи|добр\w+\s+(?:утро|день|вечер)|спасибо|благодарю)\b",
+            _t_norm_addr,
+        )
+    )
+    _audio_age = (time.time() - tracker.last_updated) if tracker.last_updated else 999.0
+    if (
+        not _is_direct_addr
+        and _audio_age < 6.0
+        and req.has_active_media
+        and (sp_score is None or sp_score < 0.40)
+        and "джарвис" not in _t_norm_addr
+    ):
+        if tracker.last_peak_dbfs < -26.0 or (tracker.last_rms_dbfs < -50.0 and (sp_score is None or sp_score < 0.25)):
+            _LOGGER.info(
+                "Background music/quiet bleed ignored (rms=%.1f peak=%.1f score=%s fu=%s media=%s): %s",
+                tracker.last_rms_dbfs, tracker.last_peak_dbfs, sp_score, req.is_follow_up, req.has_active_media, req.text,
+            )
+            return _resp(handled=True, speech="", route="quiet_bleed_ignored", silent_close=True, cont=False)
+
+    if (
+        not _is_direct_addr
+        and "джарвис" not in _t_norm_addr
+        and len(t_clean) >= 4
+        and (req.is_follow_up or req.has_active_media or req.tv_on or cinema_active)
+        and not re.match(r"^(?:привет|здравствуй|добр\w+|как\s+дела|что\s+нового|помоги|скажи|подскажи|расскажи|найди|поищи|сколько|когда|какая|какой|какие|где|кто|почему|зачем|что\s+такое|переведи)\b", _t_norm_addr)
+    ):
+        try:
+            _prev_turns = db.get_recent_turns(max_age_sec=90.0, limit=2)
+            _prev_txt = " | ".join(f"{tr.get('role')}: {str(tr.get('text') or '')[:100]}" for tr in _prev_turns) or "(нет)"
+            _addr_prompt = (
+                "Определи, обращена ли эта фраза к голосовому ассистенту «Джарвис», или это разговор человека с кем-то рядом, "
+                "реплика из фильма/ТВ, текст песни или случайный шум.\n"
+                f"Недавний диалог с Джарвисом: {_prev_txt}\n"
+                f"Открыт ли диалог (follow-up): {bool(req.is_follow_up)}. Играет ли музыка: {bool(req.has_active_media)}.\n"
+                f"Фраза: «{req.text[:220]}»\n"
+                'Верни ТОЛЬКО JSON: {"to_jarvis": true} или {"to_jarvis": false}.'
+            )
+            _addr_raw = ""
+            _ds_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+            if _ds_key:
+                _ds_url = os.environ.get("DEEPSEEK_URL", "https://api.deepseek.com/v1/chat/completions").strip()
+                _ds_mod = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.5)) as _ds_s:
+                    async with _ds_s.post(
+                        _ds_url,
+                        json={
+                            "model": _ds_mod,
+                            "messages": [{"role": "user", "content": _addr_prompt}],
+                            "response_format": {"type": "json_object"},
+                            "temperature": 0.0,
+                            "max_tokens": 20,
+                        },
+                        headers={"Authorization": f"Bearer {_ds_key}", "Content-Type": "application/json"},
+                    ) as _ds_r:
+                        if _ds_r.status == 200:
+                            _ds_j = await _ds_r.json()
+                            _addr_raw = str((((_ds_j.get("choices") or [{}])[0]).get("message") or {}).get("content") or "")
+            else:
+                _addr_raw = await llm_generate_text(_addr_prompt, json_mode=True, max_tokens=20, temperature=0.0, timeout_sec=2.5)
+            if _addr_raw and re.search(r'"to_jarvis"\s*:\s*false', _addr_raw, re.IGNORECASE):
+                _LOGGER.info("Not addressed to Jarvis (Alice-style silent close): %s", req.text)
+                return _resp(handled=True, speech="", route="not_addressed_silent_close", silent_close=True, cont=False)
+        except Exception as _ae:
+            _LOGGER.debug("addressee check skipped: %s", _ae)
 
     if req.is_follow_up:
         if (_is_explicit_stop_phrase(t_clean) or STOP_FOLLOWUP_RE.match(t_clean)) and not req.has_active_media:
             return _resp(handled=True, speech="", silent_close=True, cont=False)
         if NOISE_FILLER_RE.match(t_clean) or (len(t_clean) <= 2):
             return _resp(handled=True, speech="", silent_close=True, cont=False)
+    elif len(t_clean) <= 2 or re.fullmatch(r"(?:и|а|ну|э|эм|в|на|по|к|с|у|о|не)[!?.]*", t_clean):
+        if not _is_explicit_stop_phrase(t_clean):
+            return _resp(
+                handled=True,
+                speech=random.choice([
+                    "Прослушал вас, повторите пожалуйста чуть разборчивее.",
+                    "Связь чуть оборвалась — повторите, пожалуйста.",
+                    "Не расслышал начало фразы, повторите?",
+                ]),
+                cont=True,
+                route="stt_unclear",
+            )
+
+    # 2d. Instant local backchannel on brief presence / attention checks (zero LLM latency)
+    if re.fullmatch(
+        r"(?:джарвис[\s,]*)?(?:ты\s+(?:тут|здесь|на\s+связи|слушаешь)|на\s+связи|слушай(?:\s+меня)?|при[её]м|ау)[!?.]*",
+        t_clean,
+    ):
+        return _resp(
+            handled=True,
+            speech=random.choice(["Да, слушаю.", "Угу, на связи.", "Я здесь, говорите."]),
+            cont=True,
+            route="local_backchannel",
+        )
+
+    # 2d-alias. Voice STT artist alias learning (MUST run before create_voice_routine so "когда я говорю X..." saves alias instead of a scene!)
+    al_m = re.match(
+        r"^(?:пожалуйста\s+|джарвис\s+)?(?:когда\s+я\s+(?:говорю|прошу|называю)\s+(.+?)\s*(?:—|-|,|\s+то\s+|\s+я\s+)\s*(?:имею\s+в\s+виду|это|значит|включай)\s+(.+)|запомни\s+(?:исполнител\w*|артист\w*|алиас)\s+(.+?)\s+как\s+(.+))$",
+        req.text.strip(" .!?"),
+        flags=re.IGNORECASE,
+    )
+    if al_m:
+        raw_alias = (al_m.group(1) or al_m.group(3) or "").strip(" ,.:;!?\"'«»")
+        raw_canon = (al_m.group(2) or al_m.group(4) or "").strip(" ,.:;!?\"'«»")
+        saved = db.upsert_artist_alias(raw_alias, raw_canon)
+        if saved:
+            return _resp(
+                handled=True,
+                speech=f"Запомнил: когда скажете «{saved['alias_text']}», буду включать {saved['canonical_artist']}.",
+                cont=False,
+                route="artist_alias",
+            )
+
+    # 2e. Voice Routines, Multi-step Scenes & Dialogue Editing (must run before alarm/reminder/guard/music keywords inside steps)
+    rt_res = await create_voice_routine(req.raw_text or req.text, db, scheduler)
+    if rt_res is not None:
+        return _resp(handled=True, speech=rt_res["speech"], cont=follow_up_active, route="routine_manage")
+
+    # 2f. HA Tech Inspection, Failure Diagnostics, Offline Whitelist & Climate Trends
+    ha_ins = await handle_ha_insights_voice(req.raw_text or req.text, t_clean, db, scheduler, create_voice_routine)
+    if ha_ins is not None:
+        return _resp(handled=True, speech=ha_ins["speech"], cont=bool(ha_ins.get("cont", follow_up_active)), route=ha_ins.get("route", "ha_insights"))
+
+    # 2g. Execute saved phrase-triggered custom scenes/automations (skip inside routine sub-calls)
+    if not str(req.conversation_id or "").startswith("jarvis_routine_"):
+        ph_res = await match_and_execute_phrase_routine(t_clean, db, scheduler)
+        if ph_res is not None:
+            return _resp(handled=True, speech=ph_res["speech"], cont=follow_up_active, route="phrase_routine")
 
     # 2b. Sleep Timer, Night Mode, Cinema Mode
     sleep_resp = _handle_sleep_timer(t_clean, mp, req.current_volume)
@@ -2479,10 +3217,285 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         on = db.get_setting("guard_mode", "0") == "1"
         return _resp(handled=True, speech="Охрана дома включена." if on else "Охрана дома сейчас выключена.", cont=follow_up_active)
 
-    # 4f. Voice Routines ("каждый день в 08:30 ...", "когда выключаю ТВ ...")
-    rt_res = await create_voice_routine(req.raw_text or req.text, db, scheduler)
-    if rt_res is not None:
-        return _resp(handled=True, speech=rt_res["speech"], cont=follow_up_active)
+    # 4f. LED Ring Nightlight ("ночник", "режим ночника", "на X минут", "включи/выключи через X минут")
+    if re.search(r"\b(ночник\w*|режим\w*\s+ночник\w*)\b", t_clean):
+        _nl_eid = "switch.dzharvis_kolonka_test_nochnik_koltsa"
+        _nl_is_off = bool(re.search(r"\b(выключ\w*|отключ\w*|выруб\w*|убер\w*|погас\w*|потуш\w*|стоп)\b", t_clean))
+
+        def _parse_nl_delay(txt: str) -> int | None:
+            m = re.search(r"\b(?:на|через)\s+(полтора\s+час\w*|полчаса|час|минуту|(\d+)\s*(сек\w*|мин\w*|час\w*|ч|м|с))\b", txt)
+            if not m:
+                return None
+            raw = m.group(1)
+            if raw.startswith("полтора"):
+                return 5400
+            if raw == "полчаса":
+                return 1800
+            if raw == "час":
+                return 3600
+            if raw == "минуту":
+                return 60
+            num = int(m.group(2) or 0)
+            unit = m.group(3) or ""
+            if num <= 0:
+                return None
+            if unit.startswith(("час", "ч")):
+                return num * 3600
+            if unit.startswith(("мин", "м")):
+                return num * 60
+            return num
+
+        _nl_sec = _parse_nl_delay(t_clean)
+        _sat = req.satellite_entity or DEFAULT_SATELLITE
+        _mp = req.media_player_entity or DEFAULT_MEDIA_PLAYER
+
+        if _nl_sec is not None and re.search(r"\bчерез\b", t_clean):
+            _trig = time.time() + _nl_sec
+            _cmd = "выключи ночник" if _nl_is_off else "включи ночник"
+            db.add_scheduled_action(_trig, _cmd, _sat, _mp)
+            _w = format_duration_ru(_nl_sec)
+            return _resp(
+                handled=True,
+                speech=f"{'Выключу' if _nl_is_off else 'Включу'} режим ночника через {_w}.",
+                cont=False,
+                route="ring_nightlight_sched",
+            )
+        if _nl_sec is not None and not _nl_is_off and re.search(r"\bна\b", t_clean):
+            await scheduler._ha_post("/api/services/switch/turn_on", {"entity_id": _nl_eid})
+            db.add_scheduled_action(time.time() + _nl_sec, "выключи ночник", _sat, _mp)
+            _w = format_duration_ru(_nl_sec)
+            return _resp(
+                handled=True,
+                speech=f"Включил режим ночника на {_w}.",
+                cont=False,
+                route="ring_nightlight_for",
+            )
+        if _nl_is_off:
+            await scheduler._ha_post("/api/services/switch/turn_off", {"entity_id": _nl_eid})
+            return _resp(handled=True, speech="Выключил режим ночника.", cont=False, route="ring_nightlight_off")
+        await scheduler._ha_post("/api/services/switch/turn_on", {"entity_id": _nl_eid})
+        return _resp(handled=True, speech="Включил режим ночника.", cont=False, route="ring_nightlight_on")
+
+    # 4f2. Room Climate / SCD41 Air Quality (CO2, room temperature, room humidity)
+    _aq_norm = t_clean.replace("ё", "е")
+    _aq_is_air = bool(re.search(
+        r"\b(?:качеств\w*\s+воздух\w*|воздух\w*\s+в\s+комнат\w*|что\s+с\s+воздух\w*|как\w*\s+воздух\w*|душно\s+ли|свежо\s+ли|пора\s+ли\s+проветри\w*|нужно\s+ли\s+проветри\w*|co2|со2|цо2|углекисл\w*\s+газ\w*)\b",
+        _aq_norm,
+    ))
+    _aq_is_temp_room = bool(re.search(
+        r"\b(?:температур\w*\s+(?:в\s+комнат\w*|дома|в\s+спальн\w*|в\s+квартир\w*|тут|здесь)|сколько\s+градусов\s+(?:в\s+комнат\w*|дома|в\s+спальн\w*|в\s+квартир\w*|тут|здесь))\b",
+        _aq_norm,
+    ))
+    _aq_is_hum_room = bool(re.search(
+        r"\b(?:влажност\w*(?:\s+в\s+комнат\w*|\s+дома|\s+воздух\w*|\s+тут|\s+здесь)?)\b",
+        _aq_norm,
+    ))
+    if _aq_is_air or _aq_is_temp_room or _aq_is_hum_room:
+        _co2_d = await scheduler._ha_get("/api/states/sensor.dzharvis_kolonka_test_co2_v_komnate") or {}
+        _tmp_d = await scheduler._ha_get("/api/states/sensor.dzharvis_kolonka_test_temperatura_v_komnate") or {}
+        _hum_d = await scheduler._ha_get("/api/states/sensor.dzharvis_kolonka_test_vlazhnost_v_komnate") or {}
+        def _flt(d: dict) -> float | None:
+            try:
+                v = str(d.get("state", "")).strip()
+                if v in ("", "unknown", "unavailable", "none", "None"):
+                    return None
+                return float(v)
+            except Exception:
+                return None
+        def _ru_plural(n: int, one: str, few: str, many: str) -> str:
+            n = abs(int(n))
+            if 11 <= (n % 100) <= 14:
+                return many
+            r = n % 10
+            if r == 1:
+                return one
+            if 2 <= r <= 4:
+                return few
+            return many
+        def _fmt_temp_ru(val: float) -> str:
+            rounded = round(val, 1)
+            if abs(rounded - round(rounded)) < 0.05:
+                ti = int(round(rounded))
+                return f"{ti} {_ru_plural(ti, 'градус', 'градуса', 'градусов')}"
+            return f"{rounded:.1f} градуса".replace(".", ",")
+        def _fmt_pct_ru(val: float) -> str:
+            pi = int(round(val))
+            return f"{pi} {_ru_plural(pi, 'процент', 'процента', 'процентов')}"
+        _co2 = _flt(_co2_d)
+        _tmp = _flt(_tmp_d)
+        _hum = _flt(_hum_d)
+        if _co2 is None and _tmp is None and _hum is None:
+            return _resp(
+                handled=True,
+                speech="Датчик воздуха в комнате сейчас недоступен или ещё не прислал свежие данные.",
+                cont=follow_up_active,
+                route="scd41_unavailable",
+            )
+        if _aq_is_hum_room and not _aq_is_air and not _aq_is_temp_room and _hum is not None:
+            return _resp(
+                handled=True,
+                speech=f"Влажность в комнате сейчас {_fmt_pct_ru(_hum)}.",
+                cont=follow_up_active,
+                route="scd41_humidity",
+            )
+        if _aq_is_temp_room and not _aq_is_air and _tmp is not None:
+            _parts_t = [f"В комнате сейчас {_fmt_temp_ru(_tmp)}"]
+            if _hum is not None:
+                _parts_t.append(f"влажность {_fmt_pct_ru(_hum)}")
+            return _resp(
+                handled=True,
+                speech=", ".join(_parts_t) + ".",
+                cont=follow_up_active,
+                route="scd41_temp",
+            )
+        _parts_aq: list[str] = []
+        if _co2 is not None:
+            _ci = int(round(_co2))
+            if _ci < 800:
+                _verdict = "воздух свежий"
+            elif _ci < 1200:
+                _verdict = "воздух в норме, но скоро можно проветрить"
+            elif _ci < 1600:
+                _verdict = "душновато, лучше проветрить"
+            else:
+                _verdict = "высокий уровень углекислого газа, пора проветрить"
+            _parts_aq.append(f"В комнате {_verdict}: CO2 {_ci} ppm")
+        else:
+            _parts_aq.append("Показатели в комнате")
+        if _tmp is not None:
+            _parts_aq.append(f"температура {_fmt_temp_ru(_tmp)}")
+        if _hum is not None:
+            _parts_aq.append(f"влажность {_fmt_pct_ru(_hum)}")
+        return _resp(
+            handled=True,
+            speech=", ".join(_parts_aq) + ".",
+            cont=follow_up_active,
+            route="scd41_air",
+        )
+
+    # 4f3. Presence / Motion / Distance via HLK-LD2410 mmWave Radar
+    _rd_norm = t_clean.replace("ё", "е")
+    _rd_is_presence = bool(re.search(
+        r"\b(?:датчик\w*\s+(?:присутств\w*|движен\w*)|что\s+(?:показывает|говорит|видит)\s+радар\w*|что\s+(?:по|с)\s+радар\w*|есть\s+(?:ли\s+)?кто(?:\-нибудь|\s+нибудь)?\s+(?:в\s+комнат\w*|дома|рядом|тут|здесь)|кто(?:\-нибудь|\s+нибудь)?\s+(?:есть\s+)?в\s+комнат\w*|видишь\s+(?:ли\s+)?(?:меня|кого(?:\-нибудь)?)\s+по\s+радар\w*|как\w*\s+расстояни\w*(?:\s+до\s+меня|\s+по\s+радар\w*|\s+от\s+колонк\w*)?|на\s+каком\s+(?:я\s+)?расстояни\w*|далеко\s+ли\s+я)\b",
+        _rd_norm,
+    ))
+    if _rd_is_presence:
+        _r_pres = await scheduler._ha_get("/api/states/binary_sensor.dzharvis_kolonka_test_prisutstvie_radar") or {}
+        _r_mov  = await scheduler._ha_get("/api/states/binary_sensor.dzharvis_kolonka_test_dvizhenie_radar") or {}
+        _r_stl  = await scheduler._ha_get("/api/states/binary_sensor.dzharvis_kolonka_test_statika_radar") or {}
+        _r_dist = await scheduler._ha_get("/api/states/sensor.dzharvis_kolonka_test_rasstoianie_radar") or {}
+        _r_sdst = await scheduler._ha_get("/api/states/sensor.dzharvis_kolonka_test_distantsiia_statiki_radar") or {}
+        def _rd_on(d: dict) -> bool:
+            return str(d.get("state", "")).lower() == "on"
+        def _rd_cm(d: dict) -> int | None:
+            try:
+                v = str(d.get("state", "")).strip()
+                if v in ("", "unknown", "unavailable", "none", "None"):
+                    return None
+                return int(round(float(v)))
+            except Exception:
+                return None
+        def _cm_ru(cm: int) -> str:
+            n = abs(cm)
+            if 11 <= (n % 100) <= 14:
+                w = "сантиметрах"
+            elif (n % 10) == 1:
+                w = "сантиметре"
+            else:
+                w = "сантиметрах"
+            return f"{cm} {w}"
+        _is_pres = _rd_on(_r_pres)
+        _is_mov  = _rd_on(_r_mov)
+        _is_stl  = _rd_on(_r_stl)
+        _cm_gen  = _rd_cm(_r_dist)
+        _cm_stl  = _rd_cm(_r_sdst)
+        _is_dist_q = bool(re.search(r"\b(?:расстояни\w*|далеко\s+ли)\b", _rd_norm))
+        if _is_dist_q:
+            if _is_pres and _cm_gen is not None and _cm_gen > 0:
+                return _resp(
+                    handled=True,
+                    speech=f"По радару цель сейчас примерно в {_cm_ru(_cm_gen)}.",
+                    cont=follow_up_active,
+                    route="radar_distance",
+                )
+            return _resp(
+                handled=True,
+                speech="Радар сейчас никого не видит в зоне обнаружения.",
+                cont=follow_up_active,
+                route="radar_empty",
+            )
+        if _is_mov:
+            _d_txt = f" примерно в {_cm_ru(_cm_gen)}" if _cm_gen and _cm_gen > 0 else ""
+            return _resp(
+                handled=True,
+                speech=f"Да, в комнате есть движение — радар фиксирует цель{_d_txt}.",
+                cont=follow_up_active,
+                route="radar_motion",
+            )
+        if _is_stl or _is_pres:
+            _c = _cm_stl if (_cm_stl and _cm_stl > 0) else _cm_gen
+            _d_txt = f" примерно в {_cm_ru(_c)}" if _c and _c > 0 else ""
+            return _resp(
+                handled=True,
+                speech=f"Да, в комнате кто-то есть: движения сейчас нет, но радар видит неподвижное присутствие{_d_txt}.",
+                cont=follow_up_active,
+                route="radar_still",
+            )
+        return _resp(
+            handled=True,
+            speech="Нет, по радару в комнате сейчас никого нет.",
+            cont=follow_up_active,
+            route="radar_empty",
+        )
+
+    # 4g. Frigate Camera & On-Demand Vision (Variant B privacy)
+    cam_res = await vision_bridge.handle_voice_command(t_clean, req.raw_text or req.text)
+    if cam_res is not None:
+        return _resp(handled=True, speech=cam_res["speech"], cont=follow_up_active, route="vision")
+
+    # 4h. "Что я пропустил?" — unified digest (notes + DND buffer + service alerts + camera absence digest)
+    if re.search(
+        r"\b(?:что\s+я\s+пропустил\w*|что\s+(?:случилось|было|происходило)\s+(?:пока\s+меня\s+не\s+было|без\s+меня|дома)|сводк\w*\s+по\s+дому|пропущен\w*\s+(?:уведомлен\w*|событи\w*))\b",
+        t_clean.replace("ё", "е"),
+    ):
+        d_parts: list[str] = []
+        notes = db.list_notes(only_unread=True)
+        if notes:
+            n_txt = "; ".join(f"для {n['recipient']}: {n['text']}" if n["recipient"] else n["text"] for n in notes[:4])
+            db.mark_notes_read()
+            d_parts.append(f"Непрочитанные заметки: {n_txt}")
+        deferred = db.list_deferred_notifications(only_undelivered=True)
+        if deferred:
+            db.mark_deferred_delivered([x["id"] for x in deferred])
+            d_parts.append(f"Отложенные уведомления: {'; '.join(d['text'] for d in deferred[:4])}")
+        down_svcs = [k for k, ok in (scheduler.svc_status or {}).items() if ok is False]
+        if down_svcs:
+            d_parts.append(f"Недоступны сервисы: {', '.join(down_svcs)}")
+        vis_dig = await vision_bridge.build_absence_digest_ru()
+        if vis_dig.get("summary"):
+            d_parts.append(f"По камере ({vis_dig.get('hours', 12)} ч): {vis_dig['summary']}")
+        if not d_parts:
+            return _resp(handled=True, speech="За время вашего отсутствия ничего важного не происходило, сэр.", cont=follow_up_active, route="digest")
+        return _resp(handled=True, speech=". ".join(d_parts) + ".", cont=follow_up_active, route="digest")
+
+    # 4i. Voice YouTube Music Queue ("поставь следующим ...", "добавь в очередь ...")
+    q_m = re.match(
+        r"^(?:пожалуйста\s+|джарвис\s+)?(?:(?:поставь|включи|сыграй)\s+следующ(?:им|ей)(?:\s+(?:трек\w*|песн\w*))?|добавь\s+в\s+очередь(?:\s+(?:трек|песню))?)\s+(.+)$",
+        t_clean,
+    )
+    if q_m:
+        q_res = await yt_music.queue_query(q_m.group(1).strip(), scheduler, db, entity_id=mp)
+        return _resp(handled=True, speech=q_res.get("speech") or "Добавил в очередь.", cont=follow_up_active, route="yt_queue")
+
+    # 4j. Voice YouTube Music Similar ("включи что-нибудь похожее", "в таком же духе")
+    if re.search(
+        r"^(?:пожалуйста\s+|джарвис\s+)?"
+        r"(?:(?:включ\w*|постав\w*|запуст\w*|сыгра\w*|подбер\w*|давай)\s+(?:что[\s\-]?нибудь\s+)?(?:похож\w*|в\s+таком\s+же\s+(?:духе|стиле))"
+        r"|(?:похож(?:ую|ие|ее)\s+(?:музык\w*|трек\w*|песн\w*|радио)|что[\s\-]?нибудь\s+в\s+таком\s+же\s+(?:духе|стиле)))\b",
+        t_clean,
+    ):
+        sim_res = await yt_music.play_similar(scheduler, db, entity_id=mp)
+        return _resp(handled=True, speech=sim_res.get("speech") or "Подобрал похожую музыку.", cont=follow_up_active, route="yt_similar")
 
     # 5. Long-term Memory & Self-Coded Skills
     sk_ctrl = await _handle_skills_voice(req.text, t_clean)
@@ -2525,22 +3538,56 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         prof_lines.insert(0, f"- Текущий собеседник по голосу: {sp_name} ({sp_role})")
     elif sp_role == "guest" and existing_voices:
         prof_lines.insert(0, "- Текущий собеседник по голосу: Гость (не владелец)")
+    cam_face = vision_bridge.get_confident_live_face()
+    if cam_face:
+        prof_lines.insert(0, f"- Камера сейчас видит в кадре: {cam_face}")
+    try:
+        kb_hits = db.search_knowledge(req.text, limit=2)
+        for kh in kb_hits:
+            if float(kh.get("score") or 0) >= 3.0:
+                prof_lines.append(f"- Из личной базы знаний («{kh['title']}»): {kh['snippet']}")
+    except Exception:
+        pass
     prof_ctx = "\n".join(prof_lines)
 
     all_mems = db.list_memories()
     q_emb: list[float] | None = None
     is_trivial_hw = bool(
         re.match(
-            r"^(?:джарвис[\s,]+)?(?:включи|выключи|отключи|поставь|открой|закрой|убавь|прибавь|погромче|потише)\b",
+            r"^(?:джарвис[\s,]+)?(?:включи|выключи|отключи|поставь|открой|закрой|убавь|прибавь|погромче|потише|громкость|звук|установи\s+громкость|сделай\s+(?:по)?(?:громче|тише))\b",
             t_clean,
         )
         or re.search(
             r"\b(?:погод\w*|прогноз\w*|который\s+час|сколько\s+времен\w*|статус\s+сервер\w*|температур\w*\s+(?:сервер|на\s+улиц|дома|в\s+зале|в\s+спальн)|таймер\w*)\b",
             t_clean,
         )
+        or (
+            re.match(
+                r"^(?:джарвис[\s,]+)?(?:привет|здравствуй|как\s+дела|что\s+нового|спасибо|молодец|добрый\s+(?:день|вечер)|расскажи\s+(?:интересн\w*\s+факт|факт|истори\w*|анекдот|шутк\w*|сказк\w*))\b",
+                t_clean.replace("ё", "е"),
+            )
+            and not re.search(r"\b(?:вспомн\w*|помни\w*|запомн\w*|говорил|куда\s+я|где\s+я)\b", t_clean)
+        )
     )
-    if all_mems and len(t_clean.split()) >= 2 and not is_trivial_hw:
-        q_emb = await embed_text(t_clean, timeout_sec=0.65)
+    needs_embed = bool(
+        all_mems
+        and not is_trivial_hw
+        and (
+            _MEM_RECALL_RE.search(t_clean)
+            or (len(t_clean.split()) >= 5)
+        )
+    )
+    if needs_embed:
+        now_ec = time.time()
+        ec_hit = _EMBED_CACHE.get(t_clean)
+        if ec_hit and (now_ec - ec_hit[0]) < 600.0:
+            q_emb = ec_hit[1]
+        else:
+            q_emb = await embed_text(t_clean, timeout_sec=0.28)
+            if len(_EMBED_CACHE) >= 128:
+                oldest_ec = min(_EMBED_CACHE, key=lambda k: _EMBED_CACHE[k][0])
+                _EMBED_CACHE.pop(oldest_ec, None)
+            _EMBED_CACHE[t_clean] = (now_ec, q_emb)
     relevant = db.search_memories(t_clean, limit=5, query_embedding=q_emb)
     mem_ctx = "\n".join(f"- {m['fact']}" for m in relevant) if relevant else ""
 
@@ -2586,6 +3633,15 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
                 br_bits.append(f"недавнее фото в Telegram{cap_s}: {ph.get('summary', '')}")
     except Exception:
         pass
+    try:
+        br_bits.append(vision_bridge.build_brain_hint())
+        raw_cam = db.get_setting(LAST_VISION_CTX_KEY, "")
+        if raw_cam:
+            cv = json.loads(raw_cam)
+            if isinstance(cv, dict) and (time.time() - float(cv.get("ts") or 0)) <= 900:
+                br_bits.append(f"недавний взгляд через камеру: {cv.get('summary', '')}")
+    except Exception:
+        pass
 
     # Piggyback proactivity on first owner dialogue after >= 3h silence
     is_owner_turn = (not existing_voices) or (sp_role in ("owner", "family"))
@@ -2597,7 +3653,7 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             prev_owner_ts = 0.0
         if prev_owner_ts > 0 and (now_ts_chk - prev_owner_ts) >= 3 * 3600 and not night_active and not scheduler.is_dnd_active():
             hrs_away = round((now_ts_chk - prev_owner_ts) / 3600)
-            def_notes = db.list_deferred_notifications(only_unread=True) if hasattr(db, "list_deferred_notifications") else []
+            def_notes = db.list_deferred_notifications(only_undelivered=True) if hasattr(db, "list_deferred_notifications") else []
             extra_p = []
             if unread_notes:
                 extra_p.append(f"непрочитанных заметок: {unread_notes}")
@@ -2610,6 +3666,29 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         if (now_ts_chk - prev_owner_ts) >= 60.0:
             db.set_setting("last_owner_voice_ts", str(int(now_ts_chk)))
 
+    # 7. Semantic end-of-turn guard (Smart Turn v3.2): if user paused mid-sentence before finishing
+    _turn_complete, _turn_prob = await tracker.get_recent_turn_status(max_age_sec=15.0)
+    if (
+        _turn_prob is not None
+        and _turn_prob < 0.25
+        and not cinema_active
+        and follow_up_active
+        and not t_clean.endswith("?")
+        and (
+            re.search(
+                r"(?:\.\.\.|…|,|\b(?:и|а|но|или|что|чтобы|если|когда|про|о|об|в|на|для|как|почему|зачем|может|хочу|скажи|расскажи|напомни|включи|поставь))$",
+                req.text.strip().lower(),
+            )
+        )
+    ):
+        _LOGGER.info("Smart Turn incomplete pause (prob=%.3f): %s", _turn_prob, req.text)
+        return _resp(
+            handled=True,
+            speech=random.choice(["Договаривайте, слушаю.", "Слушаю дальше."]),
+            cont=True,
+            route="smart_turn_incomplete",
+        )
+
     br_ctx = "; ".join(br_bits)
 
     recent = db.get_recent_turns(max_age_sec=7200.0, limit=8)
@@ -2621,3 +3700,167 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         br_ctx=br_ctx,
         rec_turns=recent,
     )
+
+
+# --- Assistant Extensions REST API (shopping, expenses, knowledge RAG, watchers, integrations, DevOps) ---
+@app.get("/api/ui/shopping")
+async def ui_list_shopping(include_done: bool = False) -> dict:
+    return {"items": db.list_shopping_items(include_done=include_done)}
+
+
+@app.post("/api/ui/shopping")
+async def ui_add_shopping(payload: dict) -> dict:
+    item = str(payload.get("item") or payload.get("item_text") or "").strip()
+    if not item:
+        return {"ok": False, "error": "empty_item"}
+    return {"ok": True, "item": db.add_shopping_item(item)}
+
+
+@app.post("/api/ui/shopping/{item_id}/done")
+async def ui_done_shopping(item_id: int) -> dict:
+    return {"ok": db.mark_shopping_done(item_id=item_id) > 0}
+
+
+@app.delete("/api/ui/shopping/{item_id}")
+async def ui_del_shopping(item_id: int) -> dict:
+    return {"ok": db.delete_shopping_item(item_id)}
+
+
+@app.get("/api/ui/expenses")
+async def ui_list_expenses(days: int = 30) -> dict:
+    return {
+        "items": db.list_expenses(days=days),
+        "summary_7d": db.summarize_expenses(days=7),
+        "summary_30d": db.summarize_expenses(days=30),
+    }
+
+
+@app.post("/api/ui/expenses")
+async def ui_add_expense(payload: dict) -> dict:
+    try:
+        amount = float(payload.get("amount") or 0)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "bad_amount"}
+    if amount <= 0:
+        return {"ok": False, "error": "bad_amount"}
+    rec = db.add_expense(
+        amount=amount,
+        category=str(payload.get("category") or "общее"),
+        note=str(payload.get("note") or ""),
+        currency=str(payload.get("currency") or "RUB"),
+    )
+    return {"ok": True, "item": rec}
+
+
+@app.delete("/api/ui/expenses/{expense_id}")
+async def ui_del_expense(expense_id: int) -> dict:
+    return {"ok": db.delete_expense(expense_id)}
+
+
+@app.get("/api/ui/knowledge")
+async def ui_list_knowledge(q: str = "") -> dict:
+    if q.strip():
+        return {"items": db.search_knowledge(q.strip(), limit=10)}
+    return {"items": db.list_knowledge_docs()}
+
+
+@app.post("/api/ui/knowledge")
+async def ui_upsert_knowledge(payload: dict) -> dict:
+    title = str(payload.get("title") or "").strip()
+    content = str(payload.get("content") or "").strip()
+    if not title or not content:
+        return {"ok": False, "error": "title_and_content_required"}
+    doc = db.upsert_knowledge_doc(
+        title=title,
+        content=content,
+        source=str(payload.get("source") or "manual"),
+        tags=str(payload.get("tags") or ""),
+    )
+    return {"ok": True, "item": doc}
+
+
+@app.post("/api/ui/knowledge/sync")
+async def ui_sync_knowledge() -> dict:
+    cnt = await asyncio.to_thread(sync_knowledge_dir, db)
+    return {"ok": True, "indexed": cnt}
+
+
+@app.delete("/api/ui/knowledge/{doc_id}")
+async def ui_del_knowledge(doc_id: int) -> dict:
+    return {"ok": db.delete_knowledge_doc(doc_id)}
+
+
+@app.get("/api/ui/watchers")
+async def ui_list_watchers() -> dict:
+    return {"items": db.list_watchers(only_enabled=False)}
+
+
+@app.post("/api/ui/watchers")
+async def ui_add_watcher(payload: dict) -> dict:
+    target = str(payload.get("target") or "").strip()
+    if not target:
+        return {"ok": False, "error": "target_required"}
+    try:
+        thr = float(payload.get("threshold") or 0)
+    except (TypeError, ValueError):
+        thr = 0.0
+    w = db.add_watcher(
+        kind=str(payload.get("kind") or "url"),
+        target=target,
+        label=str(payload.get("label") or target),
+        threshold=thr,
+    )
+    return {"ok": True, "item": w}
+
+
+@app.post("/api/ui/watchers/{watcher_id}/toggle")
+async def ui_toggle_watcher(watcher_id: int, payload: dict) -> dict:
+    enabled = bool(payload.get("enabled", True))
+    return {"ok": db.toggle_watcher(watcher_id, enabled)}
+
+
+@app.post("/api/ui/watchers/run")
+async def ui_run_watchers() -> dict:
+    fired = await run_watchers_tick(
+        db,
+        scheduler,
+        tg_send_fn=lambda msg: scheduler.send_telegram_alert(msg),
+    )
+    return {"ok": True, "fired": fired}
+
+
+@app.delete("/api/ui/watchers/{watcher_id}")
+async def ui_del_watcher(watcher_id: int) -> dict:
+    return {"ok": db.delete_watcher(watcher_id)}
+
+
+@app.get("/api/ui/integrations")
+async def ui_list_integrations() -> dict:
+    return {"items": db.list_integrations()}
+
+
+@app.post("/api/ui/integrations")
+async def ui_upsert_integration(payload: dict) -> dict:
+    name = str(payload.get("name") or "").strip()
+    url = str(payload.get("url") or "").strip()
+    if not name or not url:
+        return {"ok": False, "error": "name_and_url_required"}
+    cfg = payload.get("config") if isinstance(payload.get("config"), dict) else {}
+    rec = db.upsert_integration(
+        name=name,
+        kind=str(payload.get("kind") or "webhook"),
+        url=url,
+        config=cfg,
+        enabled=bool(payload.get("enabled", True)),
+    )
+    return {"ok": True, "item": rec}
+
+
+@app.delete("/api/ui/integrations/{integration_id}")
+async def ui_del_integration(integration_id: int) -> dict:
+    return {"ok": db.delete_integration(integration_id)}
+
+
+@app.get("/api/ui/devops/docker")
+async def ui_devops_docker() -> dict:
+    return await get_local_docker_summary()

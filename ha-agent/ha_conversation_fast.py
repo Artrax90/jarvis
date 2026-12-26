@@ -5,14 +5,16 @@ import aiohttp
 from datetime import datetime, timedelta
 import json
 import logging
+import os
 import random
 import re
 import time
-from typing import Literal, override
+from typing import Any, Literal, override
 import urllib.parse
 import urllib.request
 
 from homeassistant.components import conversation
+from homeassistant.components.http import HomeAssistantView
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.const import CONF_LLM_HASS_API, CONF_PROMPT, MATCH_ALL
 from homeassistant.core import HomeAssistant
@@ -184,11 +186,49 @@ LATIN_TO_CYRILLIC = {
     "arsenal": "арсенал", "torpedo": "торпедо", "rodina": "родина", "khimki": "химки",
     "orenburg": "оренбург", "krylya": "крылья", "chelsea": "челси", "real": "реал мадрид",
     "barca": "барселона", "barcelona": "барселона", "bayern": "бавария",
-    "liverpool": "ливерпуль", "juventus": "ювентус", "psg": "псж"
+    "liverpool": "ливерпуль", "juventus": "ювентус", "psg": "псж",
+    "radio": "радио", "record": "рекорд", "europa": "европа", "plus": "плюс",
+    "dfm": "дфм", "maximum": "максимум", "relax": "релакс", "chanson": "шансон",
+    "music": "музыка", "playlist": "плейлист",
 }
 
 _CLUB_ID_CACHE: dict[str, tuple[int | None, str | None]] = dict(SEED_CLUB_IDS)
 _CLUB_PAGE_CACHE: dict[tuple[int, str, int], tuple[float, list[dict]]] = {}
+
+
+_KNOWN_ARTIST_ALIASES_HA: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r'(?:^|\b)(?:'
+            r'[ae]l+[ieya]{1,3}n?\s*(?:&|and|n|in)?\s*f[iey]{1,2}l+[aeyo]?'
+            r'|[аэ]л+[иеэяй]{1,3}[йин]{0,2}\s*(?:(?:[эеи]н[дт]?|[иа]нд)\s*)?ф[иеё]?л+[аяыио]?'
+            r')(?:\b|$)',
+            re.IGNORECASE,
+        ),
+        "Aly & Fila",
+    ),
+    (re.compile(r'\b(?:дапа\s*дип|dapa\s*deep)\b', re.IGNORECASE), "Dapa Deep"),
+    (re.compile(r'\b(?:арм[ие]н\s+ван\s+бюр+ен|armin\s+van\s+bu+ren)\b', re.IGNORECASE), "Armin van Buuren"),
+    (re.compile(r'\b(?:ш[аэ]рон\s+д[еэ][лн]\s*[ао]дел\w*|sharon\s+den\s+adel)\b', re.IGNORECASE), "Sharon den Adel"),
+    (re.compile(r'\b(?:(?:эб[оа]в|аб[оа]в)\s+[эе]нд\s+би[йо]нд|above\s*(?:&|and)\s*beyond)\b', re.IGNORECASE), "Above & Beyond"),
+    (re.compile(r'\b(?:пол\s+ван\s+дайк|paul\s+van\s+dyk)\b', re.IGNORECASE), "Paul van Dyk"),
+    (re.compile(r'\b(?:фер+и\s+корст[еэ]н|ferry\s+corsten)\b', re.IGNORECASE), "Ferry Corsten"),
+    (re.compile(r'\b(?:ть?[ие][эе]ст[оа]|ti[eë]sto)\b', re.IGNORECASE), "Tiesto"),
+    (re.compile(r'\b(?:джузеп+е\s+от+авиан+и|giuseppe\s+ottaviani)\b', re.IGNORECASE), "Giuseppe Ottaviani"),
+    (re.compile(r'\b(?:дэш\s+берлин|dash\s+berlin|solarstone|gareth\s+emery|deadmau5|daft\s+punk)\b', re.IGNORECASE), ""),
+]
+
+
+def _normalize_music_artist_query(raw_q: str) -> str:
+    q = re.sub(r'\s+', ' ', (raw_q or "").strip())
+    if not q:
+        return q
+    for pat, canonical in _KNOWN_ARTIST_ALIASES_HA:
+        if pat.search(q):
+            if not canonical:
+                return q
+            return re.sub(r'\s+', ' ', pat.sub(canonical, q)).strip()
+    return q
 
 
 def transliterate_latin_to_cyrillic(text: str) -> str:
@@ -995,21 +1035,39 @@ async def async_setup_entry(
 
 from .clean_tts import clean_tts_speech
 
-GEMINI_PROXY = os.environ.get("GEMINI_PROXY", "").strip() or None
-GEMINI_TOKEN = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={GEMINI_TOKEN}"
+
+def _load_ha_llm_secrets() -> dict[str, str]:
+    for cand in ("/config/.jarvis_llm.json", "/data/.jarvis_llm.json"):
+        try:
+            with open(cand, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                return {str(k): str(v or "").strip() for k, v in raw.items()}
+        except Exception:
+            pass
+    return {}
+
+
+_LLM_FILE_CFG = _load_ha_llm_secrets()
+GEMINI_PROXY = os.environ.get("GEMINI_PROXY", "").strip() or _LLM_FILE_CFG.get("gemini_proxy") or None
+GEMINI_TOKEN = os.environ.get("GEMINI_API_KEY", "").strip() or _LLM_FILE_CFG.get("gemini_api_key") or ""
+GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key={GEMINI_TOKEN}"
 GEMINI_MODELS = [
-    "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite-preview",
     "gemini-3-flash-preview",
 ]
 _GEMINI_COOLDOWN_UNTIL: dict[str, float] = {}
 
-DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "").strip() or _LLM_FILE_CFG.get("deepseek_api_key") or ""
 DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions"
 DEEPSEEK_MODEL = "deepseek-chat"
-OLLAMA_CHAT_URL = os.environ.get("OLLAMA_CHAT_URL", "http://127.0.0.1:11434/api/chat")
+OLLAMA_CHAT_URL = (
+    os.environ.get("OLLAMA_CHAT_URL", "").strip()
+    or _LLM_FILE_CFG.get("ollama_chat_url")
+    or "http://127.0.0.1:11434/api/chat"
+)
 OLLAMA_FALLBACK_MODEL = "jarvis-qwen3b:latest"
 _DEEPSEEK_COOLDOWN_UNTIL: float = 0.0
 _LAST_LLM_PROVIDER: str = "gemini"
@@ -1137,11 +1195,10 @@ async def _post_gemini_with_fallback(
         candidates = [GEMINI_MODELS[-1]]
     for model_name in candidates:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_TOKEN}"
-        req_payload = payload
-        if model_name == "gemini-3-flash-preview":
-            gen_cfg = dict(payload.get("generationConfig") or {})
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-            req_payload = {**payload, "generationConfig": gen_cfg}
+        gen_cfg = dict(payload.get("generationConfig") or {})
+        if "thinkingConfig" not in gen_cfg:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+        req_payload = {**payload, "generationConfig": gen_cfg}
         try:
             async with session.post(
                 url,
@@ -1185,7 +1242,7 @@ async def _post_gemini_with_fallback(
         ds_body: dict[str, Any] = {
             "model": DEEPSEEK_MODEL,
             "messages": messages,
-            "max_tokens": int(gen.get("maxOutputTokens") or 360),
+            "max_tokens": int(gen.get("maxOutputTokens") or 650),
             "temperature": float(gen.get("temperature") if gen.get("temperature") is not None else 0.3),
         }
         if oai_tools:
@@ -1228,8 +1285,13 @@ async def _post_gemini_with_fallback(
             try:
                 async with session.post(
                     OLLAMA_CHAT_URL,
-                    json={"model": OLLAMA_FALLBACK_MODEL, "messages": clean_msgs, "stream": False},
-                    timeout=aiohttp.ClientTimeout(total=15.0),
+                    json={
+                        "model": OLLAMA_FALLBACK_MODEL,
+                        "messages": clean_msgs,
+                        "stream": False,
+                        "options": {"num_predict": 420},
+                    },
+                    timeout=aiohttp.ClientTimeout(total=20.0),
                 ) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -1285,20 +1347,20 @@ def _get_active_music_players(hass: HomeAssistant, valid_states: tuple[str, ...]
 _FX_ON_PREFIX = "__FX_ON__"
 _FX_OFF_PREFIX = "__FX_OFF__"
 
-_STOP_CORE_HA_RE = re.compile(
-    r"^(?:стоп(?:\s+стоп)?|стопэ|сто|отмена|отменить|хватит|отбой|молчи|замолчи|помолчи|тихо|остановись|перестань|достаточно|заткнись)$"
-)
+_STOP_TOKEN_HA_PAT = r"(?:стоп|stop|стопэ|сто|отмена|отменить|хватит|отбой|молчи|замолчи|помолчи|тихо|остановись|перестань|достаточно|заткнись)"
+_STOP_CORE_HA_RE = re.compile(rf"^{_STOP_TOKEN_HA_PAT}(?:\s+{_STOP_TOKEN_HA_PAT})*$")
 _STOP_EXCLUDE_HA_RE = re.compile(
     r"\b(таймер\w*|будильник\w*|свет\w*|подсветк\w*|лент\w*|телевизор\w*|кондиционер\w*|увлажнител\w*|пылесос\w*|музык\w*|радио|трек\w*|песн\w*|фильм\w*|истор\w*|сказк\w*)\b"
 )
 
 
 def _is_stop_phrase_ha(q_low: str) -> bool:
-    s = re.sub(r"[^\w\sа-яё]", " ", q_low.lower()).strip()
+    s = re.sub(r"[^\w\sа-яёa-z]", " ", q_low.lower()).strip()
+    s = re.sub(r"\bstop\b", "стоп", s)
     if not s or _STOP_EXCLUDE_HA_RE.search(s):
         return False
     stripped = re.sub(
-        r"\b(?:джарвис|пожалуйста|вс[её]|спасибо|благодарю|ладно|хорошо|ок|ну|да|ага)\b",
+        r"\b(?:джарвис|jarvis|пожалуйста|вс[её]|спасибо|благодарю|ладно|хорошо|ок|ну|да|ага)\b",
         " ",
         s,
     )
@@ -1434,6 +1496,247 @@ def needs_web_search(query: str) -> bool:
     return bool(re.search(r'\b(где|когда|кто|сколько|какой\s+год|какая\s+высота|кто\s+написал|кто\s+снял)\b', q))
 
 
+_PROSODY_TAGS_RE = re.compile(r'\[(?:warm|dry|soft|urgent|curious|cheerful)\]\s*', re.IGNORECASE)
+
+
+def _strip_prosody_tags(text: str) -> str:
+    return _PROSODY_TAGS_RE.sub("", text or "").strip()
+
+
+_TOOL_INTENT_RE = re.compile(
+    r'\b(нарису\w*|рису\w*|сгенериру\w*|фото\w*|картинк\w*|изображени\w*|фотк\w*|'
+    r'навык\w*|умени\w*|скил+\w*|скрипт\w*|допиш\w*|напиш\w*\s+(?:себе|новый|код|функци\w*|скил+\w*|навык\w*)|'
+    r'созда\w*\s+(?:себе|новый|навык\w*|скил+\w*|интеграци\w*)|запрограммир\w*|плагин\w*|wled|'
+    r'запомн\w*|сохран\w*\s+в\s+памят\w*|телеграм\w*|телегу|в\s+тг|'
+    r'включ\w*|постав\w*|запуст\w*|сыгра\w*|музык\w*|трек\w*|песн\w*|останов\w*|пауз\w*|выключ\w*)\b',
+    re.IGNORECASE,
+)
+
+
+async def async_stream_llm_text(
+    hass: HomeAssistant,
+    query: str,
+    chat_log: conversation.ChatLog,
+    *,
+    agent_id: str,
+    search_context: str = "",
+    memory_context: str = "",
+    profile_context: str = "",
+    recent_turns: list[dict] | None = None,
+    brain_context: str = "",
+    speaker_role: str = "unknown",
+    night_mode: bool = False,
+) -> tuple[str | None, int]:
+    """Stream conversational Gemini/DeepSeek SSE tokens into HA ChatLog -> streaming Wyoming TTS."""
+    global _DEEPSEEK_COOLDOWN_UNTIL, _LAST_LLM_PROVIDER
+    now = datetime.now()
+    now_str = f"{now.day} {RU_MONTHS.get(now.month, '')} {now.year} года"
+    home_ctx = _build_home_context_snippet(hass, brain_context=brain_context)
+
+    night_hint = (
+        "— Сейчас ночь: отвечай максимально спокойно, мягко и кратко (1 лаконичная фраза).\n"
+        if (night_mode or now.hour >= 23 or now.hour < 6)
+        else ""
+    )
+    guest_hint = (
+        "— Перед тобой гость (не владелец): общайся вежливо, на «вы» и нейтрально; не раскрывай личные заметки и детали сервера.\n"
+        if speaker_role == "guest" and "Гость" in profile_context
+        else ""
+    )
+    system_instruction = (
+        f"Ты — Джарвис, умный домашний ассистент и адекватный собеседник. Сегодня {now_str}. "
+        f"Обстановка сейчас: {home_ctx}\n"
+        "Твой стиль речи:\n"
+        "— Общайся как живой, спокойный, мыслящий человек с хорошим вкусом и лёгкой дружелюбной иронией.\n"
+        "— Пиши так, как звучит живая устная речь: короткие ритмичные фразы, смысловые акценты через тире (« — ») и редкое многоточие («…»).\n"
+        "— Для естественности иногда начинай разговорные ответы с короткой живой связки без «сэр» («Хм, любопытно…», «Хм, хороший вопрос…», «Так, я уже смотрю…», «Сейчас разберёмся…», «Что ж, давайте посмотрим…», «Честно говоря, …», «Ну, смотрите…», «Если коротко — …», «На самом деле всё просто…», «Не буду тянуть — …», «Кстати, любопытная штука…», «В общем, дело такое…», «Отличный вопрос…»), не повторяя одну и ту же подряд.\n"
+        "— Без канцелярита, без робо-штампов и без списков со звёздочками или двоеточиями: текст сразу читается вслух.\n"
+        "— НЕ ставь слово «сэр» в каждой реплике.\n"
+        "— Отвечай соразмерно вопросу: 1–2 живые фразы на простой вопрос; 4–6 связных предложений, если нужно объяснить идею; полностью, если просят историю или сказку.\n"
+        + night_hint
+        + guest_hint
+        + "— В самом начале ответа (и, если заметно меняется тон, в начале нового предложения) ставь ОДИН тег настроения латиницей в квадратных скобках: [warm] — тепло и спокойно, [dry] — лёгкая сухая ирония, [soft] — мягко и тихо, [urgent] — срочное предупреждение, [curious] — с интересом или на вопросе, [cheerful] — бодро и дружелюбно. Теги не произносятся вслух.\n"
+        + "— У тебя ЕСТЬ полный SSH/Docker/API-доступ ко всей инфраструктуре пользователя (контейнеры, Uptime Kuma, Grafana, Prometheus и др.) через модуль infra_agent с подтверждением в Telegram. НИКОГДА не говори «у меня нет доступа», «у меня лапки» или «я не могу зайти на сервер/в панель». Если инструмент в этом ходе не вызывался — НЕ ври, что действие уже выполнено, и коротко скажи, что готов выполнить план в Telegram (попроси уточнить команду).\n"
+        + "— Все числа и даты пиши обычными цифрами."
+    )
+    if profile_context:
+        system_instruction += f"\n\n[Постоянный профиль пользователя]:\n{profile_context}"
+    if memory_context:
+        system_instruction += f"\n\n[Что ты знаешь о собеседнике]:\n{memory_context}"
+    if search_context:
+        system_instruction += f"\n\n[Актуальные факты из поиска]:\n{search_context}\nОтвечай точно по этим фактам, живым языком."
+
+    contents: list[dict] = []
+    chat_msgs = [c for c in (chat_log.content if chat_log and chat_log.content else []) if isinstance(c, (conversation.UserContent, conversation.AssistantContent))]
+    if len(chat_msgs) <= 1 and recent_turns:
+        for rt in recent_turns[-6:]:
+            r_role = "model" if rt.get("role") == "model" else "user"
+            r_txt = str(rt.get("text") or "").strip()
+            if r_txt:
+                contents.append({"role": r_role, "parts": [{"text": r_txt}]})
+    if chat_log and chat_log.content:
+        for c in chat_log.content[-10:]:
+            if isinstance(c, conversation.UserContent):
+                txt = (c.content if isinstance(c.content, str) else str(c.content)).strip()
+                if txt:
+                    contents.append({"role": "user", "parts": [{"text": txt}]})
+            elif isinstance(c, conversation.AssistantContent):
+                txt = (c.content if isinstance(c.content, str) else str(c.content)).strip()
+                if txt:
+                    contents.append({"role": "model", "parts": [{"text": txt}]})
+    valid_contents: list[dict] = []
+    last_role = None
+    for item in contents:
+        if item["role"] == last_role:
+            valid_contents[-1]["parts"][0]["text"] += "\n" + item["parts"][0]["text"]
+        else:
+            valid_contents.append(item)
+            last_role = item["role"]
+    while valid_contents and valid_contents[0]["role"] != "user":
+        valid_contents.pop(0)
+    if not valid_contents or valid_contents[-1]["role"] != "user":
+        valid_contents.append({"role": "user", "parts": [{"text": query}]})
+    else:
+        valid_contents[-1]["parts"][0]["text"] = query
+
+    collected: list[str] = []
+    ttfb_ms = 0
+    t0 = time.monotonic()
+
+    async def _delta_gen():
+        nonlocal ttfb_ms
+        global _DEEPSEEK_COOLDOWN_UNTIL, _LAST_LLM_PROVIDER
+        started_role = False
+        now_ts = time.time()
+        candidates = [m for m in GEMINI_MODELS if _GEMINI_COOLDOWN_UNTIL.get(m, 0.0) <= now_ts] or [GEMINI_MODELS[-1]]
+        connector = aiohttp.TCPConnector(force_close=True)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            # Tier 1: Gemini SSE streaming
+            for model_name in candidates:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:streamGenerateContent?alt=sse&key={GEMINI_TOKEN}"
+                payload = {
+                    "system_instruction": {"parts": [{"text": system_instruction}]},
+                    "contents": valid_contents,
+                    "generationConfig": {
+                        "maxOutputTokens": 650 if not search_context else 450,
+                        "temperature": 0.65 if not search_context else 0.25,
+                        "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+                    },
+                }
+                try:
+                    async with session.post(
+                        url,
+                        json=payload,
+                        proxy=GEMINI_PROXY,
+                        timeout=aiohttp.ClientTimeout(total=18.0, sock_read=10.0),
+                        headers={"Content-Type": "application/json", "Connection": "close"},
+                    ) as resp:
+                        if resp.status == 200:
+                            async for raw_ln in resp.content:
+                                ln = raw_ln.decode("utf-8", errors="ignore").strip()
+                                if not ln.startswith("data:"):
+                                    continue
+                                data_s = ln[5:].strip()
+                                if not data_s or data_s == "[DONE]":
+                                    continue
+                                try:
+                                    obj = json.loads(data_s)
+                                except ValueError:
+                                    continue
+                                parts = ((obj.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                                txt = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                                if not txt:
+                                    continue
+                                clean_tok = re.sub(r"[*_`#]", "", txt)
+                                if not clean_tok:
+                                    continue
+                                if not started_role:
+                                    started_role = True
+                                    ttfb_ms = int((time.monotonic() - t0) * 1000)
+                                    _LAST_LLM_PROVIDER = "gemini_stream"
+                                    yield {"role": "assistant"}
+                                collected.append(clean_tok)
+                                yield {"content": clean_tok}
+                            if collected:
+                                return
+                        elif resp.status == 429:
+                            _GEMINI_COOLDOWN_UNTIL[model_name] = time.time() + 1800.0
+                        elif resp.status in (403, 500, 503):
+                            _GEMINI_COOLDOWN_UNTIL[model_name] = time.time() + (300.0 if resp.status == 403 else 120.0)
+                except Exception as e:
+                    _LOGGER.warning("Gemini stream (%s) error: %s", model_name, e)
+                    if collected:
+                        return
+
+            # Tier 2: DeepSeek SSE streaming
+            if not collected and DEEPSEEK_API_KEY and _DEEPSEEK_COOLDOWN_UNTIL <= time.time():
+                oai_msgs = [{"role": "system", "content": system_instruction}]
+                for item in valid_contents:
+                    r_oai = "assistant" if item["role"] == "model" else "user"
+                    t_oai = "".join(p.get("text", "") for p in item.get("parts") or [])
+                    if t_oai:
+                        oai_msgs.append({"role": r_oai, "content": t_oai})
+                try:
+                    async with session.post(
+                        DEEPSEEK_URL,
+                        json={
+                            "model": DEEPSEEK_MODEL,
+                            "messages": oai_msgs,
+                            "max_tokens": 650 if not search_context else 450,
+                            "temperature": 0.65 if not search_context else 0.25,
+                            "stream": True,
+                        },
+                        timeout=aiohttp.ClientTimeout(total=18.0, sock_read=10.0),
+                        headers={
+                            "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                            "Content-Type": "application/json",
+                            "Connection": "close",
+                        },
+                    ) as resp:
+                        if resp.status == 200:
+                            async for raw_ln in resp.content:
+                                ln = raw_ln.decode("utf-8", errors="ignore").strip()
+                                if not ln.startswith("data:"):
+                                    continue
+                                data_s = ln[5:].strip()
+                                if not data_s or data_s == "[DONE]":
+                                    continue
+                                try:
+                                    obj = json.loads(data_s)
+                                except ValueError:
+                                    continue
+                                txt = (((obj.get("choices") or [{}])[0].get("delta") or {}).get("content")) or ""
+                                if not txt:
+                                    continue
+                                clean_tok = re.sub(r"[*_`#]", "", txt)
+                                if not clean_tok:
+                                    continue
+                                if not started_role:
+                                    started_role = True
+                                    ttfb_ms = int((time.monotonic() - t0) * 1000)
+                                    _LAST_LLM_PROVIDER = "deepseek_stream"
+                                    yield {"role": "assistant"}
+                                collected.append(clean_tok)
+                                yield {"content": clean_tok}
+                        elif resp.status in (401, 402, 429):
+                            _DEEPSEEK_COOLDOWN_UNTIL = time.time() + 1800.0
+                except Exception as e:
+                    _LOGGER.warning("DeepSeek stream error: %s", e)
+
+    try:
+        async for _ in chat_log.async_add_delta_content_stream(agent_id, _delta_gen()):
+            pass
+    except Exception as e:
+        _LOGGER.warning("ChatLog streaming error: %s", e)
+        if not collected:
+            return None, 0
+
+    full = "".join(collected).strip()
+    if full:
+        _LOGGER.info("Streamed LLM (%s) TTFB=%dms total=%dms len=%d", _LAST_LLM_PROVIDER, ttfb_ms, int((time.monotonic() - t0) * 1000), len(full))
+    return (full or None), ttfb_ms
+
+
 async def async_query_gemini(
     hass: HomeAssistant,
     query: str,
@@ -1447,6 +1750,9 @@ async def async_query_gemini(
     speaker_role: str = "unknown",
     night_mode: bool = False,
     allow_ollama_fallback: bool = True,
+    enable_tools: bool = True,
+    raw_system_instruction: str | None = None,
+    timeout_sec: float = 9.0,
 ) -> str | None:
     """Query Google Gemini API through the local Xray proxy with multi-turn history and natural persona."""
     now = datetime.now()
@@ -1464,20 +1770,27 @@ async def async_query_gemini(
         else ""
     )
 
-    system_instruction = (
-        f"Ты — Джарвис, умный домашний ассистент и адекватный собеседник. Сегодня {now_str}. "
-        f"Обстановка сейчас: {home_ctx}\n"
-        "Твой стиль речи:\n"
-        "— Общайся как живой, спокойный, мыслящий человек с хорошим вкусом и лёгкой дружелюбной иронией.\n"
-        "— Без канцелярита, без робо-штампов («Я с радостью помогу», «Чем могу помочь?», «К сожалению, как ИИ...») и без списков со звёздочками или двоеточиями: текст сразу читается вслух.\n"
-        "— НЕ ставь слово «сэр» в каждой реплике: используй его лишь изредка и только когда это звучит естественно и к месту.\n"
-        "— Отвечай соразмерно вопросу: 1–2 живые фразы на бытовой или фактовый вопрос, 3–4 связных предложения, если нужно порассуждать, объяснить идею или дать совет. Если уместно, можешь поддержать беседу коротким естественным вопросом.\n"
-        + night_hint
-        + guest_hint
-        + "— У тебя уже настроен рабочий Telegram-бот, поэтому НИКОГДА не выдумывай про «внутренний мессенджер», «личные чаты» или отсутствие доступа к Telegram и не предлагай пользователю копировать текст вручную.\n"
-        "— У тебя есть реальные инструменты: create_skill (написать, проверить в песочнице и подключить новый самописный Python-навык/умение), list_skills, run_skill, manage_skill, generate_image (нарисовать картинку и отправить её в Telegram), remember_fact (запомнить факт о пользователе) и send_telegram. Если просят научиться новому умению, нарисовать картинку, что-то запомнить или отправить в Телеграм — ОБЯЗАТЕЛЬНО вызывай соответствующий инструмент, а не выдумывай выполнение на словах.\n"
-        "— Все числа и даты пиши обычными цифрами (2010 год, 25 градусов, счёт 1:0)."
-    )
+    if raw_system_instruction:
+        system_instruction = raw_system_instruction
+    else:
+        system_instruction = (
+            f"Ты — Джарвис, умный домашний ассистент и адекватный собеседник. Сегодня {now_str}. "
+            f"Обстановка сейчас: {home_ctx}\n"
+            "Твой стиль речи:\n"
+            "— Общайся как живой, спокойный, мыслящий человек с хорошим вкусом и лёгкой дружелюбной иронией.\n"
+            "— Пиши так, как звучит живая устная речь: короткие ритмичные фразы, смысловые акценты через тире (« — ») и редкое многоточие («…») там, где человек делает живую паузу.\n"
+            "— Для естественности иногда начинай разговорные ответы с короткой живой связки без «сэр» («Хм, любопытно…», «Хм, хороший вопрос…», «Так, сейчас посмотрим…», «Так, я уже смотрю…», «Сейчас разберёмся…», «Что ж, давайте посмотрим…», «Если коротко — …», «Признаться, …», «Честно говоря, …», «Ну, смотрите…», «На самом деле всё просто…», «Не буду тянуть — …», «Кстати, любопытная штука…», «В общем, дело такое…», «Отличный вопрос…»), не повторяя одну и ту же подряд.\n"
+            "— Без канцелярита, без робо-штампов («Я с радостью помогу», «Чем могу помочь?», «К сожалению, как ИИ...») и без списков со звёздочками или двоеточиями: текст сразу читается вслух.\n"
+            "— НЕ ставь слово «сэр» в каждой реплике: используй его лишь изредка и только когда это звучит естественно и к месту.\n"
+            "— Отвечай соразмерно вопросу: 1–2 живые фразы на простой бытовой или фактовый вопрос; 4–6 связных предложений, если нужно порассуждать или объяснить идею; а если просят историю, сказку или развёрнутый ответ — рассказывай полностью и естественно, не обрывая мысль. Если уместно, можешь поддержать беседу коротким естественным вопросом.\n"
+            + night_hint
+            + guest_hint
+            + "— У тебя уже настроен рабочий Telegram-бот, поэтому НИКОГДА не выдумывай про «внутренний мессенджер», «личные чаты» или отсутствие доступа к Telegram и не предлагай пользователю копировать текст вручную.\n"
+            "— У тебя есть реальные инструменты: create_skill (написать, проверить в песочнице и подключить новый самописный Python-навык/умение), list_skills, run_skill, manage_skill, send_photo_telegram (найти реальную фотографию объекта, планеты, растения или места в интернете и отправить её в Telegram), generate_image (ТОЛЬКО если просят нарисовать/сгенерировать вымышленный арт, а не реальное фото), remember_fact (запомнить факт о пользователе) и send_telegram. Если просят прислать фото реального объекта (например планеты Венера, дерева, животного) — ОБЯЗАТЕЛЬНО вызывай send_photo_telegram, а не generate_image. Если просят написать, создать или дописать скилл/навык/умение (включая «напиши себе этот скилл», «допиши скилл») — ОБЯЗАТЕЛЬНО вызывай create_skill с подробной спецификацией (опираясь на предыдущую реплику, если нужно), а НЕ отшучивайся и НЕ отказывайся.\n"
+            + "— В самом начале ответа (и, если заметно меняется тон, в начале нового предложения) ставь ОДИН тег настроения латиницей в квадратных скобках: [warm] — тепло и спокойно, [dry] — лёгкая сухая ирония, [soft] — мягко и тихо, [urgent] — срочное предупреждение, [curious] — с интересом или на вопросе, [cheerful] — бодро и дружелюбно. Теги не произносятся вслух.\n"
+            + "— У тебя ЕСТЬ полный SSH/Docker/API-доступ ко всей инфраструктуре пользователя (контейнеры, Uptime Kuma, Grafana, Prometheus и др.) через модуль infra_agent с подтверждением в Telegram. НИКОГДА не говори «у меня нет доступа», «у меня лапки» или «я не могу зайти на сервер/в панель». Если инструмент в этом ходе не вызывался — НЕ ври, что действие уже выполнено, и коротко скажи, что готов выполнить план в Telegram (попроси уточнить команду).\n"
+            "— Все числа и даты пиши обычными цифрами (2010 год, 25 градусов, счёт 1:0)."
+        )
     if profile_context:
         system_instruction += (
             f"\n\n[Постоянный профиль пользователя]:\n{profile_context}\n"
@@ -1580,6 +1893,18 @@ async def async_query_gemini(
                 },
             },
             {
+                "name": "send_photo_telegram",
+                "description": "Найти реальную фотографию или изображение объекта (планеты, дерева, животного, места) и отправить её в Telegram.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING", "description": "Короткий поисковый запрос для фото, например: планета Венера фото"},
+                        "caption": {"type": "STRING", "description": "Короткая подпись к фото в Telegram"},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
                 "name": "generate_image",
                 "description": "Нарисовать (сгенерировать) картинку по описанию и отправить её пользователю в Telegram.",
                 "parameters": {
@@ -1651,10 +1976,11 @@ async def async_query_gemini(
             "list_skills": ("GET", "/skills", {}, 5.0),
             "run_skill": ("POST", "/skills/execute", {"skill": str(args.get("skill") or ""), "query": str(args.get("query") or query)}, 22.0),
             "manage_skill": ("POST", "/skills/manage", {"skill": str(args.get("skill") or ""), "action": str(args.get("action") or "toggle")}, 5.0),
+            "send_photo_telegram": ("POST", "/telegram/send_image", {"query": str(args.get("query") or query), "caption": str(args.get("caption") or args.get("query") or "")}, 14.0),
             "generate_image": ("POST", "/media/imagine", {"prompt": str(args.get("prompt") or query), "caption": str(args.get("caption") or args.get("prompt") or ""), "send_telegram": True}, 28.0),
             "remember_fact": ("POST", "/memories/add", {"fact": str(args.get("fact") or "").strip(), "tags": "llm_tool"}, 5.0),
             "send_telegram": ("POST", "/telegram/send", {"text": str(args.get("text") or "").strip()}, 8.0),
-            "play_youtube_music": ("POST", "/media/yt/play", {"query": str(args.get("query") or query).strip()}, 25.0),
+            "play_youtube_music": ("POST", "/media/yt/play", {"query": _normalize_music_artist_query(str(args.get("query") or query).strip()), "defer_after_tts": True}, 25.0),
             "control_youtube_music": ("POST", "/api/media/control", {"action": ctrl_act}, 10.0),
         }
         spec = routes.get(fname)
@@ -1680,17 +2006,18 @@ async def async_query_gemini(
                     "parts": [{"text": system_instruction}]
                 },
                 "contents": valid_contents,
-                "tools": brain_tools,
                 "generationConfig": {
-                    "maxOutputTokens": 360 if (conversational and not search_context) else 280,
+                    "maxOutputTokens": 650 if (conversational and not search_context) else 450,
                     "temperature": 0.65 if (conversational and not search_context and _step == 0) else 0.25,
                 },
             }
+            if enable_tools:
+                payload["tools"] = brain_tools
             data = await _post_gemini_with_fallback(
                 session,
                 payload,
                 query_label=query,
-                timeout_sec=9.0,
+                timeout_sec=timeout_sec,
                 allow_ollama_fallback=allow_ollama_fallback,
             )
 
@@ -1703,7 +2030,7 @@ async def async_query_gemini(
 
             fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
             if not fn_calls:
-                text = "".join([p.get("text", "") for p in parts]).strip()
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
                 if text:
                     return text
                 return None
@@ -1829,6 +2156,48 @@ def _find_speaker_entities(hass: HomeAssistant, device_id: str | None) -> tuple[
     return mp_eid, num_eid
 
 
+async def _apply_speaker_volume(
+    hass: HomeAssistant,
+    mp_eid: str | None,
+    num_eid: str | None,
+    pct_val: float,
+) -> None:
+    """Apply speaker volume to both ESPHome number entity (speaker_volume) and media_players so auto_volume does not revert it."""
+    pct = max(0.0, min(100.0, float(pct_val)))
+    vol_float = round(pct / 100.0, 2)
+    calls = []
+    if num_eid:
+        calls.append(
+            hass.services.async_call(
+                "number",
+                "set_value",
+                {"entity_id": num_eid, "value": pct},
+                blocking=True,
+            )
+        )
+    if mp_eid:
+        calls.append(
+            hass.services.async_call(
+                "media_player",
+                "volume_set",
+                {"entity_id": mp_eid, "volume_level": vol_float},
+                blocking=True,
+            )
+        )
+        ma_eid = f"{mp_eid}_2"
+        if (ma_st := hass.states.get(ma_eid)) is not None and ma_st.state != "unavailable":
+            calls.append(
+                hass.services.async_call(
+                    "media_player",
+                    "volume_set",
+                    {"entity_id": ma_eid, "volume_level": vol_float},
+                    blocking=False,
+                )
+            )
+    if calls:
+        await asyncio.gather(*calls, return_exceptions=True)
+
+
 async def _async_handle_volume_command(
     hass: HomeAssistant,
     q_low: str,
@@ -1893,34 +2262,13 @@ async def _async_handle_volume_command(
                     else "Звук выключил."
                 )
             elif 11 <= val <= 100:
-                vol_float = val / 100.0
-                if mp_eid:
-                    await hass.services.async_call("media_player", "volume_set", {"entity_id": mp_eid, "volume_level": vol_float}, blocking=True)
-                elif num_eid:
-                    await hass.services.async_call("number", "set_value", {"entity_id": num_eid, "value": float(val)}, blocking=True)
+                await _apply_speaker_volume(hass, mp_eid, num_eid, float(val))
                 return f"Поставил громкость на {val} процентов."
 
     if target_level is None:
         return None
 
-    vol_float = target_level / 10.0
-    if mp_eid:
-        await hass.services.async_call(
-            "media_player",
-            "volume_set",
-            {"entity_id": mp_eid, "volume_level": vol_float},
-            blocking=True,
-        )
-    elif num_eid:
-        # Fallback if media_player isn't exposed: calibrate 1..10 to 60..95%
-        pct = 0.0 if target_level == 0 else round(56.0 + target_level * 3.9)
-        await hass.services.async_call(
-            "number",
-            "set_value",
-            {"entity_id": num_eid, "value": pct},
-            blocking=True,
-        )
-
+    await _apply_speaker_volume(hass, mp_eid, num_eid, float(target_level * 10))
     return msg_template
 
 
@@ -2378,6 +2726,24 @@ async def _async_handle_media_command(
 ) -> str | None:
     """Handle Stage 3 music, radio, ambient sounds, and playback controls."""
     t_clean = q_low.strip(" .!?")
+    # Never start playback on hypothetical/conditional questions ("если мы включим музыку, он может синхронизироваться?")
+    is_music_info_q = bool(
+        re.search(
+            r"\b(что\s+(?:сейчас|тут|это)\s+(?:играет|за\s+(?:трек|песн\w*))|какой\s+(?:трек|песн\w*)|какая\s+песн\w*|кто\s+по[её]т|как\s+называется)\b",
+            t_clean,
+        )
+    )
+    if not is_music_info_q and (
+        re.search(r"\bесли\b.*\b(?:включ\w*|постав\w*|запуст\w*)\b", t_clean)
+        or (
+            q_low.rstrip().endswith("?")
+            and re.search(
+                r"\b(может\s+(?:ли|он)|сможет\s+ли|умеет\s+ли|можно\s+ли|синхрониз\w*|в\s+такт|как\s+(?:это|он))\b",
+                t_clean,
+            )
+        )
+    ):
+        return None
 
     # 0. Save current playing track (or last Shazam track) into Jarvis memory
     if re.search(r'\b(запомн\w*|сохран\w*|добавь\s+в\s+(?:избранн\w*|памят\w*))\s+(?:этот\s+|текущ\w*\s+)?(?:трек|песн\w*|композиц\w*|исполнител\w*|станци\w*|радио)\b', t_clean):
@@ -2458,39 +2824,107 @@ async def _async_handle_media_command(
         return _pick(["Поставил на паузу.", "Пауза."])
 
     if re.search(r'\b(продолж\w*|играй\s+дальше|сними\s+с\s+пауз\w*)\b', t_clean) and "таймер" not in t_clean:
-        active = [s.entity_id for s in _get_active_music_players(hass, valid_states=("paused",))]
-        mp_eid = active[0] if active else _resolve_target_media_player(hass, t_clean, device_id)[0]
+        sat_eid_res, _ = _resolve_satellite_and_player(hass, device_id)
+        paused_players = [s.entity_id for s in _get_active_music_players(hass, valid_states=("paused",))]
+        mp_eid = paused_players[0] if paused_players else _resolve_target_media_player(hass, t_clean, device_id)[0]
         if not mp_eid:
             return "Плеер не найден."
-        await _post_jarvis_json(JARVIS_BRAIN_URL, "/media/yt/resume", {}, timeout_sec=2.0)
-        await hass.services.async_call("media_player", "media_play", {"entity_id": mp_eid}, blocking=True)
-        return _pick(["Продолжаем.", "Включил обратно."])
+        if paused_players:
+            await _post_jarvis_json(
+                JARVIS_BRAIN_URL,
+                "/media/yt/resume",
+                {"entity_id": mp_eid, "defer_after_tts": False, "satellite_entity_id": sat_eid_res},
+                timeout_sec=5.0,
+            )
+            await hass.services.async_call("media_player", "media_play", {"entity_id": mp_eid}, blocking=True)
+            return _pick(["Продолжаем.", "Включил обратно."])
+        res = await _post_jarvis_json(
+            JARVIS_BRAIN_URL,
+            "/media/yt/resume",
+            {"entity_id": mp_eid, "defer_after_tts": True, "satellite_entity_id": sat_eid_res},
+            timeout_sec=12.0,
+        )
+        if isinstance(res, dict) and res.get("ok"):
+            return str(res.get("speech") or "Продолжаю.")
+        return str((res or {}).get("speech") or "Сейчас нечего продолжать — включите трек или радио.")
 
-    if re.search(r'\b(следующ\w*\s+(?:трек|песн\w*|композиц\w*)|переключи\s+(?:трек|песн\w*)|дальше\s+трек|скипн\w*)\b', t_clean) or re.fullmatch(r'следующий|следующая|скип', t_clean):
+    _is_next_explicit = bool(
+        re.search(r'\b(следующ\w*\s+(?:трек|песн\w*|композиц\w*)|переключи\s+(?:трек|песн\w*)|дальше\s+трек|скипн\w*)\b', t_clean)
+        or re.fullmatch(r'следующий|следующая|скип', t_clean)
+    )
+    _is_next_short = bool(re.fullmatch(r'дальше|впер[её]д|пропусти|пропустить', t_clean))
+    if _is_next_explicit or _is_next_short:
         yt_st = await _fetch_jarvis_brain_json("/media/yt/status")
-        if isinstance(yt_st, dict) and yt_st.get("active"):
-            res = await _post_jarvis_json(JARVIS_BRAIN_URL, "/media/yt/next", {}, timeout_sec=25.0)
-            if isinstance(res, dict) and res.get("speech"):
-                return str(res["speech"])
-        active = [s.entity_id for s in _get_active_music_players(hass, valid_states=("playing", "paused"))]
-        mp_eid = active[0] if active else _resolve_target_media_player(hass, t_clean, device_id)[0]
-        if not mp_eid:
-            return "Не вижу активного плеера."
-        await hass.services.async_call("media_player", "media_next_track", {"entity_id": mp_eid}, blocking=True)
-        return "Переключил дальше."
+        yt_on = bool(isinstance(yt_st, dict) and yt_st.get("active"))
+        active = [s.entity_id for s in _get_active_music_players(hass, valid_states=("playing", "paused", "buffering"))]
+        if _is_next_explicit or yt_on or active:
+            if yt_on:
+                res = await _post_jarvis_json(JARVIS_BRAIN_URL, "/media/yt/next", {}, timeout_sec=25.0)
+                if isinstance(res, dict) and res.get("ok"):
+                    return ""
+                if isinstance(res, dict) and res.get("speech"):
+                    return str(res["speech"])
+                return ""
+            mp_eid = active[0] if active else _resolve_target_media_player(hass, t_clean, device_id)[0]
+            if not mp_eid:
+                return "Не вижу активного плеера."
+            st_mp = hass.states.get(mp_eid)
+            feats = int((st_mp.attributes.get("supported_features") or 0)) if st_mp else 0
+            if feats & 32:
+                try:
+                    await hass.services.async_call("media_player", "media_next_track", {"entity_id": mp_eid}, blocking=True)
+                except Exception as e:
+                    _LOGGER.warning("media_next_track failed on %s: %s", mp_eid, e)
+            return ""
 
-    if re.search(r'\b(предыдущ\w*\s+(?:трек|песн\w*)|верни\s+предыдущ\w*)\b', t_clean):
+    if re.search(r'\b(сначала|заново|в\s+начало|с\s+начала)\b', t_clean):
         yt_st = await _fetch_jarvis_brain_json("/media/yt/status")
-        if isinstance(yt_st, dict) and yt_st.get("active"):
-            res = await _post_jarvis_json(JARVIS_BRAIN_URL, "/media/yt/prev", {}, timeout_sec=25.0)
-            if isinstance(res, dict) and res.get("speech"):
-                return str(res["speech"])
-        active = [s.entity_id for s in _get_active_music_players(hass, valid_states=("playing", "paused"))]
-        mp_eid = active[0] if active else _resolve_target_media_player(hass, t_clean, device_id)[0]
-        if not mp_eid:
-            return "Не вижу активного плеера."
-        await hass.services.async_call("media_player", "media_previous_track", {"entity_id": mp_eid}, blocking=True)
-        return "Вернул предыдущий трек."
+        yt_on = bool(isinstance(yt_st, dict) and yt_st.get("active"))
+        active = [s.entity_id for s in _get_active_music_players(hass, valid_states=("playing", "paused", "buffering"))]
+        if is_media_ctx or yt_on or active:
+            if yt_on:
+                res = await _post_jarvis_json(JARVIS_BRAIN_URL, "/media/yt/restart", {}, timeout_sec=25.0)
+                if isinstance(res, dict) and res.get("ok"):
+                    return ""
+                if isinstance(res, dict) and res.get("speech"):
+                    return str(res["speech"])
+                return ""
+            mp_eid = active[0] if active else _resolve_target_media_player(hass, t_clean, device_id)[0]
+            if mp_eid:
+                st_mp = hass.states.get(mp_eid)
+                feats = int((st_mp.attributes.get("supported_features") or 0)) if st_mp else 0
+                if feats & 2:
+                    try:
+                        await hass.services.async_call("media_player", "media_seek", {"entity_id": mp_eid, "seek_position": 0}, blocking=True)
+                    except Exception as e:
+                        _LOGGER.warning("media_seek failed on %s: %s", mp_eid, e)
+            return ""
+
+    _is_prev_explicit = bool(re.search(r'\b(предыдущ\w*\s+(?:трек|песн\w*|композиц\w*)|верни\s+предыдущ\w*)\b', t_clean))
+    _is_prev_short = bool(re.fullmatch(r'назад|предыдущий|предыдущая', t_clean))
+    if _is_prev_explicit or _is_prev_short:
+        yt_st = await _fetch_jarvis_brain_json("/media/yt/status")
+        yt_on = bool(isinstance(yt_st, dict) and yt_st.get("active"))
+        active = [s.entity_id for s in _get_active_music_players(hass, valid_states=("playing", "paused", "buffering"))]
+        if _is_prev_explicit or yt_on or active:
+            if yt_on:
+                res = await _post_jarvis_json(JARVIS_BRAIN_URL, "/media/yt/prev", {}, timeout_sec=25.0)
+                if isinstance(res, dict) and res.get("ok"):
+                    return ""
+                if isinstance(res, dict) and res.get("speech"):
+                    return str(res["speech"])
+                return ""
+            mp_eid = active[0] if active else _resolve_target_media_player(hass, t_clean, device_id)[0]
+            if not mp_eid:
+                return "Не вижу активного плеера."
+            st_mp = hass.states.get(mp_eid)
+            feats = int((st_mp.attributes.get("supported_features") or 0)) if st_mp else 0
+            if feats & 16:
+                try:
+                    await hass.services.async_call("media_player", "media_previous_track", {"entity_id": mp_eid}, blocking=True)
+                except Exception as e:
+                    _LOGGER.warning("media_previous_track failed on %s: %s", mp_eid, e)
+            return ""
 
     is_standalone_stop = _is_stop_phrase_ha(t_clean)
     active_media_list = _get_active_music_players(hass, valid_states=("playing", "paused", "buffering"))
@@ -2522,14 +2956,17 @@ async def _async_handle_media_command(
         t_clean,
     )
     is_play_cmd = bool(re.search(r'\b(включ\w*|постав\w*|запуст\w*|сыгра\w*|вруб\w*)\b', t_media))
+    has_known_artist = any(pat.search(t_media) for pat, _ in _KNOWN_ARTIST_ALIASES_HA)
     has_audio_type = bool(
-        re.search(r'\b(музык\w*|радио(?:станц\w*)?|подкаст\w*|трек\w*|песн\w*|исполнител\w*|артист\w*|групп\w*|альбом\w*|дидже\w*|плейлист\w*|подборк\w*|ремикс\w*|что\s+(?:ты\s+)?(?:только\s+что\s+)?распознал\w*|шум\s+дожд\w*|шум\s+океан\w*|звуки\s+природ\w*|волн\w*|дожд\w*|европ\w+\s+плюс)\b', t_media)
-        or (re.search(r'\b(рекорд|энерджи|шансон|наше\s+радио)\b', t_media) and re.search(r'\b(колонк\w*|радио|фон)\b', t_media))
+        re.search(r'\b(музык\w*|радио(?:станц\w*)?|radio|record|подкаст\w*|трек\w*|песн\w*|исполнител\w*|артист\w*|групп\w*|альбом\w*|дидже\w*|плейлист\w*|подборк\w*|ремикс\w*|что\s+(?:ты\s+)?(?:только\s+что\s+)?распознал\w*|шум\s+дожд\w*|шум\s+океан\w*|звуки\s+природ\w*|волн\w*|дожд\w*|европ\w+\s+плюс|монте[\s\-]?карло|дорожн\w+\s+радио|наше\s+радио|русское\s+радио|хит\s+фм|ретро\s+фм)\b', t_media)
+        or (re.search(r'\b(рекорд|энерджи|шансон|наше\s+радио|дфм|максимум)\b', t_media) and re.search(r'\b(колонк\w*|радио|фон|станц\w*|эфир)\b', t_media))
+        or re.fullmatch(r'(?:пожалуйста\s+|джарвис\s+)?(?:включ\w*|постав\w*|запуст\w*|сыгра\w*|вруб\w*)\s+(?:радио\s+)?(?:рекорд|record|европу?\s*плюс|шансон|энерджи|наше\s+радио|дфм|dfm|монте\s*карло|максимум|ретро\s*фм|хит\s*фм)', t_media)
     )
-    if not (is_play_cmd and has_audio_type):
+    if not (is_play_cmd and (has_audio_type or has_known_artist)):
         return None
     t_clean = t_media
 
+    sat_eid_media, _ = _resolve_satellite_and_player(hass, device_id)
     mp_eid, area_prep = _resolve_target_media_player(hass, t_clean, device_id)
     if not mp_eid:
         return "Сейчас не вижу свободного плеера."
@@ -2551,7 +2988,7 @@ async def _async_handle_media_command(
         )
         return _pick(["Включаю шум дождя.", "Хорошо, ставлю дождь."])
 
-    if re.search(r'\b(океан\w*|мор\w*|волн\w*|природ\w*)\b', t_clean):
+    if re.search(r'\b(океан\w*|мор(?:е|я|ю|ем|ск\w*)|волн\w*|природ\w*)\b', t_clean):
         if mass_eid:
             try:
                 await hass.services.async_call("music_assistant", "play_media", {"entity_id": mass_eid, "media_id": "Шум океана"}, blocking=True)
@@ -2582,7 +3019,7 @@ async def _async_handle_media_command(
             yt_res = await _post_jarvis_json(
                 JARVIS_BRAIN_URL,
                 "/media/yt/play",
-                {"query": rec_label, "entity_id": mp_eid},
+                {"query": rec_label, "entity_id": mp_eid, "defer_after_tts": True, "satellite_entity_id": sat_eid_media},
                 timeout_sec=25.0,
             )
             if isinstance(yt_res, dict) and yt_res.get("ok"):
@@ -2596,21 +3033,36 @@ async def _async_handle_media_command(
             return f"Не удалось запустить распознанный трек — {rec_label}."
         return "Я ещё не распознавал трек, чтобы включить его."
 
-    # Extract media query
-    is_radio = "радио" in t_clean
+    # Extract media query: take text strictly after the last play verb so conversational prefixes
+    # like "всё хорошо, включи алленфила" don't pollute YouTube Music search!
+    is_radio = bool("радио" in t_clean or re.search(r'\b(европ\w*\s+плюс|монте[\s\-]?карло|дорожн\w*|хит\s+фм|ретро\s+фм|радио\s*7|шансон|дфм|рекорд)\b', t_clean))
     is_podcast = "подкаст" in t_clean
-    media_q = re.sub(r'\b(пожалуйста|джарвис|включи\w*|вруб\w*|поставь\w*|запусти\w*|сыграй\w*|музык\w*|радио\w*|подкаст\w*|трек\w*|песн\w*|исполнител\w*|артист\w*|групп\w*|альбом\w*|дидже\w*|плейлист\w*|подборк\w*)\b', ' ', t_clean)
+    media_src = t_clean
+    m_verbs = list(re.finditer(r'\b(?:включи\w*|вруб\w*|поставь\w*|запусти\w*|сыграй\w*)\b', t_clean))
+    if m_verbs:
+        tail = t_clean[m_verbs[-1].end():].strip(" ,.!?:;")
+        if len(tail) >= 2:
+            media_src = tail
+    media_q = re.sub(
+        r'\b(пожалуйста|джарвис|хорошо|ладно|окей|ок|ага|угу|супер|отлично|давай|тогда|лучше|сейчас|вс[её]|'
+        r'включи\w*|вруб\w*|поставь\w*|запусти\w*|сыграй\w*|музык\w*|радио\w*|подкаст\w*|трек\w*|песн\w*|'
+        r'исполнител\w*|артист\w*|групп\w*|альбом\w*|дидже\w*|плейлист\w*|подборк\w*)\b',
+        ' ',
+        media_src,
+    )
     if area_prep:
         media_q = re.sub(rf'\b{re.escape(area_prep)}\b', ' ', media_q)
     media_q = re.sub(r'\s+', ' ', media_q).strip(" ,.!?")
+
+    media_q = _normalize_music_artist_query(media_q)
 
     # Free YouTube Music for general music, tracks, and artists
     if not is_radio and not is_podcast:
         yt_res = await _post_jarvis_json(
             JARVIS_BRAIN_URL,
             "/media/yt/play",
-            {"query": media_q, "entity_id": mp_eid},
-            timeout_sec=25.0,
+            {"query": media_q, "entity_id": mp_eid, "defer_after_tts": True, "satellite_entity_id": sat_eid_media},
+            timeout_sec=28.0,
         )
         if isinstance(yt_res, dict) and yt_res.get("ok"):
             loc_str = f" {area_prep}" if area_prep else ""
@@ -2618,6 +3070,20 @@ async def _async_handle_media_command(
             return f"{base_speech[:-1]}{loc_str}." if loc_str and base_speech.endswith(".") else f"{base_speech}{loc_str}"
         if not mass_eid and isinstance(yt_res, dict) and yt_res.get("speech"):
             return str(yt_res["speech"])
+
+    # Direct Radio stream engine in jarvis-brain (transcoded HTTP MP3 for reliable ESP32 playback)
+    if is_radio:
+        rad_q = media_q or "Радио Рекорд"
+        rad_res = await _post_jarvis_json(
+            JARVIS_BRAIN_URL,
+            "/media/radio/play",
+            {"query": rad_q, "entity_id": mp_eid, "defer_after_tts": True, "satellite_entity_id": sat_eid_media},
+            timeout_sec=12.0,
+        )
+        if isinstance(rad_res, dict) and rad_res.get("ok"):
+            loc_str = f" {area_prep}" if area_prep else ""
+            base_speech = str(rad_res.get("speech") or f"Включаю радио «{rad_q}».")
+            return f"{base_speech[:-1]}{loc_str}." if loc_str and base_speech.endswith(".") else f"{base_speech}{loc_str}"
 
     if mass_eid:
         if not media_q:
@@ -2810,7 +3276,11 @@ async def _query_jarvis_brain(payload: dict) -> dict | None:
     """Query the external jarvis-brain service on VM200 with dynamic timeout for skill/SSH execution."""
     txt_low = str(payload.get("text", "")).lower()
     is_slow_op = bool(re.search(
-        r'\b(навык\w*|научис\w*|скилл\w*|умени\w*|способност\w*|функци\w*|модул\w*|нарису\w*|рису\w*|картин\w*|изображ\w*|сгенериру\w*|придума\w*|парол\w*|сервер\w*|хост\w*|ssh|логин|пароль|правил\w*|кажд\w*|когда|охран\w*|лайк\w*|любим\w*|трек\w*|дизлайк\w*|игра\w*)\b',
+        r'\b(навык\w*|научис\w*|скилл\w*|умени\w*|способност\w*|функци\w*|модул\w*|нарису\w*|рису\w*|картин\w*|изображ\w*|сгенериру\w*|придума\w*|парол\w*|'
+        r'сервер\w*|хост\w*|ssh|логин|пароль|правил\w*|кажд\w*|когда|охран\w*|лайк\w*|любим\w*|трек\w*|дизлайк\w*|игра\w*|'
+        r'сцен\w*|сценари\w*|автоматизац\w*|рутин\w*|добавь\s+(?:туда|в\s+сцен)|убери\s+(?:из|оттуда)|перенес\w*|'
+        r'техосмотр\w*|диагностик\w*|аудит\w*|батарейк\w*|битые|отвалил\w*|почему\s+не\s+сработал\w*|'
+        r'климат\w*|влажност\w*|температур\w*|тренд\w*|дайджест\w*|отсутств\w*|пока\s+меня\s+не\s+было)\b',
         txt_low,
     ))
     timeout = aiohttp.ClientTimeout(total=28.0 if is_slow_op else 5.5)
@@ -3729,7 +4199,11 @@ async def _async_handle_telegram_command(
     """Send shopping list, notes, live info (weather/news/status), context follow-up, or custom text via Telegram bridge."""
     has_tg_kw = bool(re.search(r'\b(телеграм\w*|телегу|тг)\b', q_low))
     has_send_kw = bool(re.search(r'\b(отправ\w*|пришл\w*|скин\w*|перешл\w*|напиш\w*|вышл\w*)\b', q_low))
+    has_img_kw = bool(re.search(r'\b(фото\w*|фотографи\w*|картинк\w*|изображени\w*|фотк\w*)\b', q_low))
     if not has_tg_kw and has_send_kw and re.search(r'(?:^|\s)(?:мне\s+)?в\s*$', q_low.strip(" .!?")):
+        has_tg_kw = True
+    # "пришли фото венеры" / "скинь картинку баобаба" (without explicit "в телеграм") defaults to Telegram photo delivery
+    if not has_tg_kw and has_send_kw and has_img_kw and not re.search(r'\b(камер\w*|наблюден\w*|кадр\w*|нарису\w*|сгенериру\w*|придума\w*)\b', q_low):
         has_tg_kw = True
 
     # Detect context follow-up when Jarvis previously asked "Что именно отправить в Telegram?"
@@ -3824,13 +4298,83 @@ async def _async_handle_telegram_command(
         return body_str.strip(), "сообщение", None
 
     body = re.sub(
-        r'\b(пожалуйста|джарвис|отправ\w*|пришл\w*|скин\w*|перешл\w*|напиш\w*|вышл\w*|мне|в\s+телеграм\w*|в\s+телегу|в\s+тг|сюда|туда(?:\s+же)?|также|так\s+же|ещё|еще)\b',
+        r'\b(пожалуйста|джарвис|согласен|согласна|давай|ладно|хорошо|ок|ага|угу|да|отправ\w*|пришл\w*|скин\w*|перешл\w*|напиш\w*|вышл\w*|мне|в\s+телеграм\w*|в\s+телегу|в\s+тг|сюда|туда(?:\s+же)?|также|так\s+же|ещё|еще)\b',
         ' ',
         norm_text,
         flags=re.IGNORECASE,
     )
     body = re.sub(r'(?:^|\s)(?:в|на)\s*$', ' ', body, flags=re.IGNORECASE)
     body = re.sub(r'\s+', ' ', body).strip(" ,.:!?")
+
+    # Image/Photo lookup and delivery to Telegram ("пришли фото этого дерева / кота в телеграм")
+    has_img_req = bool(re.search(r'\b(фото\w*|фотографи\w*|картинк\w*|изображени\w*|фотк\w*)\b', q_low))
+    if has_img_req and not re.search(r'\b(камер\w*|наблюден\w*|кадр\w*)\b', q_low):
+        img_topic = re.sub(
+            r'\b(фото\w*|фотографи\w*|картинк\w*|изображени\w*|фотк\w*|этого|этой|этот|эту|это|его|е[её]|их|того|той)\b',
+            ' ',
+            body,
+            flags=re.IGNORECASE,
+        )
+        img_topic = re.sub(r'\s+', ' ', img_topic).strip(" ,.:!?")
+        ctx_lines: list[str] = []
+        if recent_turns:
+            for rt in recent_turns[-6:]:
+                txt = str(rt.get("text") or "").strip()
+                if txt:
+                    ctx_lines.append(txt[:350])
+        if chat_log and chat_log.content:
+            for c in chat_log.content[-6:]:
+                txt = str(getattr(c, "content", "") or "").strip()
+                if txt and txt[:350] not in ctx_lines:
+                    ctx_lines.append(txt[:350])
+        needs_ctx = (
+            len(img_topic) < 3
+            or bool(ctx_lines)
+            or bool(re.search(r'\b(этого|этой|этот|эту|его|е[её]|их|того|той|о\s+ч[её]м|про\s+что|дерев\w*|растени\w*|животн\w*|город\w*|мест\w*)\b', body.lower()))
+        )
+        if needs_ctx or img_topic:
+            ctx_blob = " | ".join(ctx_lines) if ctx_lines else "нет"
+            extract_q = (
+                f"Недавний диалог: {ctx_blob}\n"
+                f"Просьба пользователя: {norm_text}"
+            )
+            ai_q = await async_query_gemini(
+                hass,
+                extract_q,
+                chat_log=None,
+                search_context="",
+                conversational=False,
+                allow_ollama_fallback=False,
+                enable_tools=False,
+                raw_system_instruction=(
+                    "Ты — модуль извлечения и исправления поисковых запросов для поиска реальных фотографий в сети. "
+                    "По недавнему диалогу и просьбе пользователя верни ТОЛЬКО 2–4 точных русских или латинских слова "
+                    "в именительном падеже (без кавычек, двоеточий и пояснений). "
+                    "Обязательно исправляй опечатки и искажения распознавания речи (STT) с опорой на диалог "
+                    "(например: «тихогоходки» при разговоре о тихоходках -> «тихоходка под микроскопом», "
+                    "«пришли фото венеры» -> «планета Венера фото»)."
+                ),
+                timeout_sec=5.0,
+            )
+            if ai_q:
+                clean_ai_q = re.sub(r'^["«\']+|["»\'.!?]+$', '', ai_q.splitlines()[0].strip())
+                if 2 <= len(clean_ai_q) <= 60 and not re.search(r'\b(отправил|готово|извини|не могу|вышлю)\b', clean_ai_q.lower()):
+                    img_topic = clean_ai_q
+        final_q = img_topic or body
+        if len(final_q) >= 2:
+            img_res = await _post_jarvis_json(
+                JARVIS_BRAIN_URL,
+                "/telegram/send_image",
+                {"query": final_q, "caption": final_q},
+                timeout_sec=22.0,
+            )
+            if isinstance(img_res, dict) and img_res.get("sent"):
+                ttl = str(img_res.get("title") or final_q).strip()
+                return f"Отправил фото в Telegram: {ttl}."
+            reason = (img_res or {}).get("reason", "") if isinstance(img_res, dict) else ""
+            if reason == "telegram_not_configured":
+                return "Не настроен токен Telegram-бота."
+            return f"Не удалось найти или отправить фото по запросу «{final_q}»."
 
     # Explicit reference to previous response or empty body ("в телеграм отправь" / "скинь это в телегу" / "отправь его в")
     body_ref_clean = re.sub(
@@ -4139,7 +4683,7 @@ _RU_LIGHT_EFFECTS: list[tuple[str, str, str]] = [
     (r'\b(?:салют\w*|фейерверк\w*)\b', "Fireworks", "Фейерверк"),
     (r'\b(?:молн\w*|гроз\w*)\b', "Lightning", "Молния"),
     (r'\bдожд\w*\b', "Rain", "Дождь"),
-    (r'\b(?:океан\w*|мор\w*)\b', "Pacifica", "Океан"),
+    (r'\b(?:океан\w*|мор(?:е|я|ю|ем|ск\w*))\b', "Pacifica", "Океан"),
     (r'\bматриц\w*\b', "Matrix", "Матрица"),
     (r'\bплазм\w*\b', "Plasma", "Плазма"),
     (r'\bзатухан\w*\b', "Fade", "Затухание"),
@@ -4382,7 +4926,7 @@ async def _async_handle_smart_device_control(
         pal_st = hass.states.get("select.wled_color_palette")
         pal_opts = list(pal_st.attributes.get("options") or [])
         ru_pal_map = {
-            r'океан|мор': 'Ocean',
+            r'океан|\bмор(?:е|я|ю|ем|ск\w*)': 'Ocean',
             r'радуг|радуж': 'Rainbow',
             r'огон|огн|плам': 'Fire',
             r'аврор|северн\w*\s+сиян': 'Aurora',
@@ -4420,7 +4964,12 @@ async def _async_handle_smart_device_control(
             return f"Установил палитру WLED «{chosen_pal}»."
         return "Назовите палитру для подсветки, например: океан, радуга, огонь, аврора, закат, лес или сакура."
 
-    if hass.states.get("select.wled_preset") and re.search(r'\bпресет\w*\b', t_num):
+    if (
+        hass.states.get("select.wled_preset")
+        and re.search(r'\bпресет\w*\b', t_num)
+        and re.search(r'\b(включ\w*|постав\w*|выбер\w*|смен\w*|запуст\w*|активир\w*)\b', t_num)
+        and not re.search(r'\b(созда\w*|сдела\w*|придума\w*|говор\w*|сохран\w*|допиш\w*|напиш\w*|добав\w*|протест\w*|тестир\w*)\b', t_num)
+    ):
         ps_st = hass.states.get("select.wled_preset")
         ps_opts = list(ps_st.attributes.get("options") or [])
         if ps_st.state in ("unavailable", "unknown") or not ps_opts:
@@ -4744,7 +5293,8 @@ async def async_query_gemini_with_ha_tools(
         "2) Никогда не придумывай выполнение действия, если не вызвал call_ha_service.\n"
         "3) Для света brightness_pct (0..100), rgb_color ([r,g,b]), kelvin (2000..6500), effect (название эффекта, например Solid/Rainbow/Aurora/Fire 2012/Breathe/Colorloop/Pacifica). Для select сервис select_option и option. Для ТВ muted (true/false) или volume_level (0.0..1.0). Для штор position (0..100). Для климата temperature или hvac_mode.\n"
         "4) Если пользователь просто спрашивает показания/статус датчиков или устройств — отвечай точно по данным выше или вызови get_ha_states.\n"
-        "5) Если пользователь просит включить/поставить песню, трек или исполнителя (даже с искажениями STT, например «армин ван бюрн ин шарон денадель») — обязательно вызывай play_youtube_music, передавая точное имя артиста/трека латиницей (например «дапа дип» -> «Dapa Deep», «армин ван бюрн ин шарон денадель» -> «Armin van Buuren Sharon den Adel»); НИКОГДА не подменяй на другого артиста типа Daft Punk. Если просит остановить/выключить/поставить на паузу/переключить музыку — вызывай control_youtube_music.\n"
+        "5) Если пользователь просит включить/поставить песню, трек или исполнителя (даже с искажениями STT, например «allenfiel» / «али фила» / «аллен фил» -> «Aly & Fila», «дапа дип» -> «Dapa Deep», «армин ван бюрн ин шарон денадель» -> «Armin van Buuren Sharon den Adel») — обязательно вызывай play_youtube_music, передавая точное имя артиста/трека латиницей; НИКОГДА не подменяй на другого похожего артиста (например Daft Punk или Allen & Envy). Если просит остановить/выключить/поставить на паузу/переключить музыку — вызывай control_youtube_music.\n"
+        "6) Если пользователь просит посмотреть через камеру, узнать что сейчас видно на столе/в комнате, кто есть в кадре, поискать событие в архиве камеры или прислать фото с камеры в Telegram — обязательно вызывай inspect_camera.\n"
         + extra_rules
     )
 
@@ -4793,7 +5343,7 @@ async def async_query_gemini_with_ha_tools(
                 "description": (
                     "Найти и включить песню, трек, альбом или исполнителя через бесплатный YouTube Music. "
                     "Передавай запрос ТОЧНО как сказал пользователь (или точную послоговую транслитерацию в латиницу, "
-                    "например «дапа дип» -> «Dapa Deep»); НИКОГДА не заменяй на другого похожего артиста."
+                    "например «дапа дип» -> «Dapa Deep», «allenfiel» / «али фила» -> «Aly & Fila»); НИКОГДА не заменяй на другого похожего артиста (вроде Allen & Envy)."
                 ),
                 "parameters": {
                     "type": "OBJECT",
@@ -4805,13 +5355,45 @@ async def async_query_gemini_with_ha_tools(
             },
             {
                 "name": "control_youtube_music",
-                "description": "Остановить, поставить на паузу, возобновить или переключить текущую музыку.",
+                "description": "Остановить, поставить на паузу, возобновить, переключить текущую музыку или добавить трек следующим в очередь.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "action": {"type": "STRING", "description": "stop, pause, resume, next или prev"},
+                        "action": {"type": "STRING", "description": "stop, pause, resume, next, prev или queue_next"},
+                        "query": {"type": "STRING", "description": "Запрос трека/артиста (только если action=queue_next)"},
                     },
                     "required": ["action"],
+                },
+            },
+            {
+                "name": "inspect_camera",
+                "description": (
+                    "Взаимодействовать с камерой наблюдения (Frigate): "
+                    "analyze_frame — сделать один кадр и описать ответ на вопрос; "
+                    "local_status — 100% локально узнать, кто/сколько человек сейчас в кадре и последние события без отправки кадра в облако; "
+                    "visit_history — 100% локально узнать, кто сегодня/за день приходил в комнату или появлялся в кадре; "
+                    "send_telegram — отправить текущее фото с камеры в Telegram; "
+                    "search_events — семантический поиск событий в локальном архиве Frigate."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "description": "analyze_frame, local_status, visit_history, send_telegram или search_events"},
+                        "question": {"type": "STRING", "description": "Вопрос по кадру или запрос поиска в архиве"},
+                        "camera": {"type": "STRING", "description": "Имя камеры (по умолчанию avtech)"},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "search_memory_and_notes",
+                "description": "Искать по долговременной памяти Джарвиса, заметкам для членов семьи и недавним диалогам.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {"type": "STRING", "description": "Ключевая тема или вопрос для поиска в памяти и заметках"},
+                    },
+                    "required": ["query"],
                 },
             },
         ]
@@ -4864,7 +5446,7 @@ async def async_query_gemini_with_ha_tools(
 
                 fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
                 if not fn_calls:
-                    txt = "".join(p.get("text", "") for p in parts).strip()
+                    txt = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
                     if txt and executed_toggle_dirs and not has_other_tool:
                         if all(d == "on" for d in executed_toggle_dirs):
                             return f"{_FX_ON_PREFIX}{txt}"
@@ -4910,26 +5492,59 @@ async def async_query_gemini_with_ha_tools(
                             result_obj = {"ok": False, "error": str(ex)}
                     elif fname == "play_youtube_music":
                         has_other_tool = True
-                        music_q = str(args.get("query") or query).strip()
+                        music_q = _normalize_music_artist_query(str(args.get("query") or query).strip())
+                        sat_eid_tool, _ = _resolve_satellite_and_player(hass, None)
                         mp_eid = _resolve_target_media_player(hass, query.lower(), None)[0]
                         yt_res = await _post_jarvis_json(
                             JARVIS_BRAIN_URL,
                             "/media/yt/play",
-                            {"query": music_q, "entity_id": mp_eid},
+                            {"query": music_q, "entity_id": mp_eid, "defer_after_tts": True, "satellite_entity_id": sat_eid_tool},
                             timeout_sec=25.0,
                         )
                         result_obj = yt_res if isinstance(yt_res, dict) else {"ok": False, "error": "YouTube Music timeout"}
                     elif fname == "control_youtube_music":
                         has_other_tool = True
                         ctrl_act = str(args.get("action") or "stop").strip().lower()
-                        if ctrl_act not in ("stop", "pause", "resume", "next", "prev"):
-                            ctrl_act = "stop"
-                        res = await _post_jarvis_json(JARVIS_BRAIN_URL, "/api/media/control", {"action": ctrl_act}, timeout_sec=10.0)
-                        if ctrl_act == "stop":
+                        if ctrl_act == "queue_next":
+                            q_nxt = str(args.get("query") or query).strip()
                             mp_eid = _resolve_target_media_player(hass, query.lower(), None)[0]
-                            for eid in set([s.entity_id for s in _get_active_music_players(hass, valid_states=("playing", "paused", "buffering"))] + ([mp_eid] if mp_eid else [])):
-                                await hass.services.async_call("media_player", "media_stop", {"entity_id": eid}, blocking=True)
+                            res = await _post_jarvis_json(
+                                JARVIS_BRAIN_URL,
+                                "/media/yt/queue",
+                                {"query": q_nxt, "entity_id": mp_eid},
+                                timeout_sec=18.0,
+                            )
+                        else:
+                            if ctrl_act not in ("stop", "pause", "resume", "next", "prev"):
+                                ctrl_act = "stop"
+                            res = await _post_jarvis_json(JARVIS_BRAIN_URL, "/api/media/control", {"action": ctrl_act}, timeout_sec=10.0)
+                            if ctrl_act == "stop":
+                                mp_eid = _resolve_target_media_player(hass, query.lower(), None)[0]
+                                for eid in set([s.entity_id for s in _get_active_music_players(hass, valid_states=("playing", "paused", "buffering"))] + ([mp_eid] if mp_eid else [])):
+                                    await hass.services.async_call("media_player", "media_stop", {"entity_id": eid}, blocking=True)
                         result_obj = res if isinstance(res, dict) else {"ok": True, "action": ctrl_act}
+                    elif fname == "inspect_camera":
+                        has_other_tool = True
+                        vis_act = str(args.get("action") or "local_status").strip().lower()
+                        vis_q = str(args.get("question") or query).strip()
+                        vis_cam = str(args.get("camera") or "avtech").strip() or "avtech"
+                        vis_res = await _post_jarvis_json(
+                            JARVIS_BRAIN_URL,
+                            "/api/vision/inspect",
+                            {"action": vis_act, "question": vis_q, "camera": vis_cam},
+                            timeout_sec=14.0,
+                        )
+                        result_obj = vis_res if isinstance(vis_res, dict) else {"ok": False, "error": "Vision service timeout"}
+                    elif fname == "search_memory_and_notes":
+                        has_other_tool = True
+                        mem_q = str(args.get("query") or query).strip()
+                        mem_res = await _post_jarvis_json(
+                            JARVIS_BRAIN_URL,
+                            "/api/memory/search",
+                            {"query": mem_q, "limit": 6},
+                            timeout_sec=5.0,
+                        )
+                        result_obj = mem_res if isinstance(mem_res, dict) else {"ok": False, "error": "Memory search unavailable"}
                     else:
                         has_other_tool = True
                         result_obj = {"ok": False, "error": "Unknown tool"}
@@ -4950,9 +5565,9 @@ _MULTI_CMD_VERBS_RE = re.compile(
 def _split_multi_commands(norm_text: str) -> list[str]:
     """Split compound smart-home utterances into individual executable commands when safe."""
     t_low = norm_text.lower().strip()
-    if re.search(r'\b(кто|что\s+такое|почему|зачем|как\s+работает|расскажи|объясни|анекдот|новости|погод\w*|нарису\w*|рису\w*|сгенериру\w*|придума\w*|сочин\w*)\b', t_low):
+    if re.search(r'\b(кто|что\s+такое|почему|зачем|как\s+работает|расскажи|объясни|анекдот|новости|погод\w*|нарису\w*|рису\w*|сгенериру\w*|придума\w*|сочин\w*|техосмотр\w*|диагностик\w*|аудит\w*|тренд\w*|дайджест\w*|пока\s+меня\s+не\s+было)\b', t_low):
         return []
-    if re.match(r'^(?:пожалуйста\s+|джарвис\s+)?(?:запомни|оставь\s+записк|передай\s|добавь\s+в\s+список)', t_low):
+    if re.match(r'^(?:пожалуйста\s+|джарвис\s+)?(?:запомни|оставь\s+записк|передай\s|добавь\s+в\s+список|(?:сделай|создай|настрой|измени|отредактируй|добавь|удали|перенеси)\s+(?:так\s*,?\s*чтобы|сцен\w*|сценари\w*|автоматизац\w*|правил\w*|рутин\w*|туда|в\s+сцен))', t_low):
         return []
     parts = re.split(
         r'\s*(?:,\s*(?:и|а\s+также|потом|затем)\s+|,\s+|\s+(?:а\s+также|потом|затем)\s+|\s+и\s+)\s*',
@@ -5105,6 +5720,127 @@ async def async_execute_bulk_or_context_command(
         return f"{fx_pref}{loc_prefix}все устройства включены: {listed}." if loc_prefix else f"{fx_pref}Все устройства включены: {listed}."
 
 
+def _collect_entity_refs(node: Any, out: set[str]) -> None:
+    """Recursively collect entity_id strings referenced inside HA YAML automation/script configs."""
+    if isinstance(node, list):
+        for item in node:
+            _collect_entity_refs(item, out)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            if k in ("entity_id", "entities"):
+                if isinstance(v, str) and "." in v and "{{" not in v:
+                    for part in v.split(","):
+                        p = part.strip()
+                        if "." in p and " " not in p:
+                            out.add(p)
+                elif isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, str) and "." in item and "{{" not in item and " " not in item:
+                            out.add(item.strip())
+            else:
+                _collect_entity_refs(v, out)
+
+
+def _scan_ha_configs_sync(config_dir: str) -> dict[str, Any]:
+    """Parse HA automations, scripts, scenes, packages, and trace errors in executor."""
+    import glob
+    import yaml
+
+    config_items: list[dict[str, Any]] = []
+    trace_errors: list[dict[str, Any]] = []
+
+    def _safe_load_yaml(path: str) -> Any:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                return yaml.safe_load(f)
+        except Exception:
+            return None
+
+    def _extract_block(kind: str, data: Any) -> None:
+        if isinstance(data, list):
+            for idx, entry in enumerate(data):
+                if isinstance(entry, dict):
+                    refs: set[str] = set()
+                    _collect_entity_refs(entry, refs)
+                    config_items.append({
+                        "kind": kind,
+                        "id": str(entry.get("id") or entry.get("alias") or f"{kind}_{idx}"),
+                        "title": str(entry.get("alias") or entry.get("name") or entry.get("id") or f"{kind}_{idx}"),
+                        "entities": sorted(refs),
+                    })
+        elif isinstance(data, dict):
+            for key, entry in data.items():
+                if isinstance(entry, dict):
+                    refs = set()
+                    _collect_entity_refs(entry, refs)
+                    config_items.append({
+                        "kind": kind,
+                        "id": str(entry.get("id") or key),
+                        "title": str(entry.get("alias") or entry.get("name") or key),
+                        "entities": sorted(refs),
+                    })
+
+    _extract_block("automation", _safe_load_yaml(os.path.join(config_dir, "automations.yaml")))
+    _extract_block("script", _safe_load_yaml(os.path.join(config_dir, "scripts.yaml")))
+    _extract_block("scene", _safe_load_yaml(os.path.join(config_dir, "scenes.yaml")))
+
+    pkg_dir = os.path.join(config_dir, "packages")
+    if os.path.isdir(pkg_dir):
+        for pfile in sorted(glob.glob(os.path.join(pkg_dir, "*.yaml"))):
+            pdata = _safe_load_yaml(pfile)
+            if isinstance(pdata, dict):
+                for sect_key, kind in (("automation", "automation"), ("script", "script"), ("scene", "scene")):
+                    if sect_key in pdata:
+                        _extract_block(kind, pdata[sect_key])
+
+    traces_path = os.path.join(config_dir, ".storage", "trace.saved_traces")
+    if os.path.isfile(traces_path):
+        try:
+            with open(traces_path, "r", encoding="utf-8", errors="ignore") as f:
+                tdata = json.load(f)
+            raw_map = (tdata.get("data") if isinstance(tdata, dict) else {}) or {}
+            if isinstance(raw_map, dict):
+                for item_key, tlist in raw_map.items():
+                    if not isinstance(tlist, list):
+                        continue
+                    for tr in tlist[-3:]:
+                        if not isinstance(tr, dict):
+                            continue
+                        err = tr.get("error")
+                        sc_ex = tr.get("script_execution")
+                        if err or sc_ex in ("error", "aborted"):
+                            trace_errors.append({
+                                "item_id": str(item_key),
+                                "error": str(err or sc_ex or ""),
+                                "state": str(tr.get("state") or ""),
+                                "timestamp": tr.get("timestamp"),
+                            })
+        except Exception:
+            pass
+
+    return {"config_items": config_items, "trace_errors": trace_errors[:15]}
+
+
+class JarvisAuditView(HomeAssistantView):
+    """Read-only HTTP endpoint exposing parsed HA YAML config refs & traces to jarvis-brain."""
+
+    url = "/api/jarvis/audit"
+    name = "api:jarvis:audit"
+    requires_auth = True
+
+    async def get(self, request) -> Any:
+        hass: HomeAssistant = request.app["hass"]
+        data = await hass.async_add_executor_job(_scan_ha_configs_sync, hass.config.config_dir)
+        ent_reg = er.async_get(hass)
+        known = sorted({e.entity_id for e in ent_reg.entities.values()} | {s.entity_id for s in hass.states.async_all()})
+        return self.json({
+            "ok": True,
+            "known_entities": known,
+            "config_items": data["config_items"],
+            "trace_errors": data["trace_errors"],
+        })
+
+
 class OllamaConversationEntity(
     conversation.ConversationEntity,
     conversation.AbstractConversationAgent,
@@ -5126,6 +5862,12 @@ class OllamaConversationEntity(
     async def async_added_to_hass(self) -> None:
         """When entity is added to Home Assistant."""
         await super().async_added_to_hass()
+        if not self.hass.data.get("_jarvis_audit_view_reg"):
+            self.hass.data["_jarvis_audit_view_reg"] = True
+            try:
+                self.hass.http.register_view(JarvisAuditView())
+            except Exception as e:
+                _LOGGER.debug("JarvisAuditView register err: %s", e)
         conversation.async_set_agent(self.hass, self.entry, self)
 
     @override
@@ -5237,6 +5979,8 @@ class OllamaConversationEntity(
                 )
                 for m_eid in active_media_eids:
                     await self.hass.services.async_call("media_player", "media_stop", {"entity_id": m_eid}, blocking=True)
+                if mp_eid and mp_eid not in active_media_eids:
+                    await self.hass.services.async_call("media_player", "media_stop", {"entity_id": mp_eid}, blocking=False)
             intent_res = ha_intent.IntentResponse(language=user_input.language or "ru")
             return conversation.ConversationResult(
                 response=intent_res,
@@ -5296,27 +6040,33 @@ class OllamaConversationEntity(
             elif night_mode:
                 await _apply_whisper_volume_once(self.hass, mp_eid, sat_eid, target_vol=0.25)
             speech_resp = clean_tts_speech(clean_raw, norm_text)
+            speech_display = _strip_prosody_tags(speech_resp)
             intent_res = ha_intent.IntentResponse(language=user_input.language or "ru")
             if speech_resp:
                 intent_res.async_set_speech(speech_resp)
-            if chat_log is not None and speech_resp:
+            if chat_log is not None and speech_display:
                 chat_log.async_add_assistant_content_without_tools(
                     conversation.AssistantContent(
                         agent_id=self.entity_id,
-                        content=speech_resp
+                        content=speech_display
                     )
                 )
             use_cont = False if is_stop_word else (follow_up_flag if cont is None else cont)
-            if not is_stop_word and not use_cont and cont is None and follow_up_enabled and re.search(r'\?[»"\'!\)\s]*$', speech_resp):
+            if not is_stop_word and cont is None and re.match(
+                r'^(?:включаю|ставлю|продолжа(?:ю|ем)|следующий\s+трек|возвращаю)\b',
+                speech_display.lower().strip(),
+            ) and "?" not in speech_display:
+                use_cont = False
+            if not is_stop_word and not use_cont and cont is None and follow_up_enabled and re.search(r'\?[»"\'!\)\s]*$', speech_display):
                 use_cont = True
-            if speech_resp and not is_stop_word:
+            if speech_display and not is_stop_word:
                 self.hass.async_create_task(
                     _post_jarvis_json(
                         JARVIS_BRAIN_URL,
                         "/memory/ingest",
                         {
                             "user_text": norm_text,
-                            "assistant_text": speech_resp,
+                            "assistant_text": speech_display,
                             "source": "voice" if user_input.device_id else "telegram",
                         },
                         timeout_sec=3.0,
@@ -5349,6 +6099,11 @@ class OllamaConversationEntity(
                     await self.hass.services.async_call("light", "turn_off", {"entity_id": lst.entity_id}, blocking=False)
             return await _make_fast_result(brain_res["speech"], cont=False)
 
+        if brain_res and brain_res.get("cinema_action") == "off":
+            if (tv_s := self.hass.states.get("switch.televizor")) and tv_s.state == "on":
+                await self.hass.services.async_call("switch", "turn_off", {"entity_id": "switch.televizor"}, blocking=False)
+            return await _make_fast_result(brain_res["speech"], cont=True)
+
         if brain_res and brain_res.get("trigger_morning_briefing"):
             brief = await _async_build_morning_briefing(self.hass, prefix=brain_res.get("speech") or "")
             return await _make_fast_result(brief, cont=False)
@@ -5362,7 +6117,7 @@ class OllamaConversationEntity(
 
         async def _run_single_fast_skill(seg_raw: str, allow_brain: bool = False) -> tuple[str | None, bool | None]:
             seg_norm = transliterate_latin_to_cyrillic(seg_raw)
-            seg_low = seg_norm.lower().strip()
+            seg_low = seg_norm.lower().strip(" .!?,")
 
             if allow_brain:
                 b_res = await _query_jarvis_brain({
@@ -5458,7 +6213,18 @@ class OllamaConversationEntity(
 
             m_resp = await _async_handle_media_command(self.hass, seg_low, user_input.device_id)
             if m_resp is not None:
-                return m_resp, False if (m_resp == "" or bool(re.fullmatch(r'(?:стоп|хватит|отбой)', seg_low.strip(" .!?")))) else None
+                is_media_action_done = (
+                    m_resp == ""
+                    or bool(re.fullmatch(r'(?:стоп|хватит|отбой)', seg_low.strip(" .!?")))
+                    or (
+                        not m_resp.rstrip().endswith("?")
+                        and bool(re.match(
+                            r'^(?:включаю|хорошо,\s*ставлю|ставлю|следующий\s+трек|возвращаю|продолжа(?:ю|ем)|включил\s+обратно|поставил\s+на\s+паузу|пауза|выключил|остановил\s+музыку|хорошо,\s*тишина|переключил\s+дальше|вернул\s+предыдущий|подобрал\s+похожее)\b',
+                            m_resp.lower().strip(),
+                        ))
+                    )
+                )
+                return m_resp, False if is_media_action_done else None
 
             if is_device_status_query(seg_norm):
                 return get_active_devices_summary(self.hass, seg_norm), None
@@ -5497,10 +6263,20 @@ class OllamaConversationEntity(
                     fx_pref = _FX_ON_PREFIX if on_cmd else _FX_OFF_PREFIX
                     return f"{fx_pref}{dev_title} {verb}.", False
 
-            smart_resp = await _async_handle_smart_device_control(self.hass, seg_low, chat_log=chat_log)
-            if smart_resp:
-                return smart_resp, None
+            is_info_question = bool(
+                re.match(
+                    r'^(?:пожалуйста\s+|джарвис\s+)?(?:расскажи|объясни|почему|зачем|как\s+устроен\w*|что\s+такое|кто\s+так\w*|в\s+ч[её]м\s+разница)\b',
+                    seg_low,
+                )
+            )
+            if not is_info_question:
+                smart_resp = await _async_handle_smart_device_control(self.hass, seg_low, chat_log=chat_log)
+                if smart_resp:
+                    return smart_resp, None
             return None, None
+
+        if brain_res and brain_res.get("handled") and brain_res.get("speech"):
+            return await _make_fast_result(brain_res["speech"])
 
         # Multi-command chain support ("выключи свет в зале, включи телевизор и поставь радио Рекорд")
         multi_parts = _split_multi_commands(user_input.text)
@@ -5526,9 +6302,6 @@ class OllamaConversationEntity(
                 elif all(t == _FX_OFF_PREFIX for t in chain_fx_tags):
                     joined = _FX_OFF_PREFIX + joined
                 return await _make_fast_result(joined)
-
-        if brain_res and brain_res.get("handled") and brain_res.get("speech"):
-            return await _make_fast_result(brain_res["speech"])
 
         single_reply, single_cont = await _run_single_fast_skill(user_input.text, allow_brain=False)
         if single_reply is not None:
@@ -5581,8 +6354,64 @@ class OllamaConversationEntity(
                                 break
                 snippets = await async_search_searxng(self.hass, search_q)
 
-            # 3. Query Gemini (conversational mode if no web search needed, grounded if factual search)
+            # 3. Query Gemini (stream directly into HA ChatLog -> streaming Baranov TTS for pure chat!)
             t_gem0 = time.time()
+            can_stream = (
+                chat_log is not None
+                and hasattr(chat_log, "async_add_delta_content_stream")
+                and not _TOOL_INTENT_RE.search(norm_text)
+                and not is_whisper
+                and not night_mode
+            )
+            if can_stream:
+                streamed_text, ttfb_ms = await async_stream_llm_text(
+                    self.hass,
+                    norm_text,
+                    chat_log,
+                    agent_id=self.entity_id,
+                    search_context=snippets,
+                    memory_context=mem_ctx,
+                    profile_context=prof_ctx,
+                    recent_turns=recent_turns,
+                    brain_context=brain_ctx,
+                    speaker_role=speaker_role,
+                    night_mode=night_mode,
+                )
+                if streamed_text:
+                    intent_res = ha_intent.IntentResponse(language=user_input.language or "ru")
+                    speech_clean = clean_tts_speech(streamed_text, norm_text)
+                    speech_display = _strip_prosody_tags(speech_clean)
+                    intent_res.async_set_speech(speech_clean)
+                    use_cont = follow_up_flag
+                    if not use_cont and follow_up_enabled and re.search(r'\?[»"\'!\)\s]*$', speech_display):
+                        use_cont = True
+                    self.hass.async_create_task(
+                        _post_jarvis_json(
+                            JARVIS_BRAIN_URL,
+                            "/memory/ingest",
+                            {"user_text": norm_text, "assistant_text": speech_display},
+                            timeout_sec=10.0,
+                        )
+                    )
+                    self.hass.async_create_task(
+                        _post_jarvis_json(
+                            JARVIS_BRAIN_URL,
+                            "/internal/turn_telemetry",
+                            {
+                                "transcript": norm_text,
+                                "route": _LAST_LLM_PROVIDER,
+                                "llm_ms": int((time.time() - t_gem0) * 1000),
+                                "total_ms": int((time.time() - t_start) * 1000),
+                            },
+                            timeout_sec=2.0,
+                        )
+                    )
+                    return conversation.ConversationResult(
+                        response=intent_res,
+                        conversation_id=conv_id,
+                        continue_conversation=use_cont,
+                    )
+
             gemini_text = await async_query_gemini(
                 self.hass,
                 norm_text,

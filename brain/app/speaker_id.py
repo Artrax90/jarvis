@@ -64,7 +64,7 @@ class SpeakerIdentifier:
             try:
                 cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
                     model=str(MODEL_PATH),
-                    num_threads=2,
+                    num_threads=1,
                     debug=False,
                     provider="cpu",
                 )
@@ -104,9 +104,9 @@ class SpeakerIdentifier:
     def match_profile(
         embedding: list[float] | None,
         profiles: list[dict],
-        threshold: float = 0.56,
+        threshold: float = 0.46,
     ) -> tuple[str, str, float | None]:
-        """Return (speaker_name, speaker_role, best_score)."""
+        """Return (speaker_name, speaker_role, best_score) using centroid + multi-sample comparison."""
         if not profiles:
             return "", "unknown", None
         if not embedding:
@@ -115,12 +115,22 @@ class SpeakerIdentifier:
         best_role = "guest"
         best_score = -1.0
         for prof in profiles:
+            candidates: list[tuple[list[float], float]] = []
             pe = prof.get("embedding") or []
-            if len(pe) != len(embedding):
+            if len(pe) == len(embedding):
+                candidates.append((pe, 1.0))
+            for samp in (prof.get("samples") or []):
+                if isinstance(samp, list) and len(samp) == len(embedding):
+                    candidates.append((samp, 0.98))
+            if not candidates:
                 continue
-            score = sum(a * b for a, b in zip(embedding, pe))
-            if score > best_score:
-                best_score = score
+            prof_best = -1.0
+            for vec, weight in candidates:
+                sc = sum(a * b for a, b in zip(embedding, vec)) * weight
+                if sc > prof_best:
+                    prof_best = sc
+            if prof_best > best_score:
+                best_score = prof_best
                 best_name = str(prof.get("name") or "")
                 best_role = str(prof.get("role") or "family")
         if best_score >= threshold and best_name:

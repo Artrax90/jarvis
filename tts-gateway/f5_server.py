@@ -1,10 +1,12 @@
 import asyncio
+from datetime import datetime
 import hashlib
 import io
 import json
 import logging
 import os
 import re
+import sys
 import threading
 import wave
 from pathlib import Path
@@ -288,8 +290,159 @@ def normalize_text(text: str) -> str:
     return t
 
 def make_silence(duration_sec: float, rate: int, channels: int, width: int) -> bytes:
+    """Generate ultra-subtle warm room tone (~ -66 dBFS) instead of dead digital zero."""
     num_frames = int(rate * duration_sec)
-    return b"\x00" * (num_frames * channels * width)
+    if num_frames <= 0:
+        return b""
+    if width != 2 or channels != 1:
+        return b"\x00" * (num_frames * channels * width)
+    rng = np.random.default_rng(num_frames + rate)
+    white = rng.standard_normal(num_frames).astype(np.float32)
+    # One-pole low-pass for warm room ambience (no hiss)
+    room = np.empty_like(white)
+    prev = 0.0
+    for idx in range(num_frames):
+        prev = prev * 0.86 + float(white[idx]) * 0.14
+        room[idx] = prev
+    rms = float(np.sqrt(np.mean(room ** 2) + 1e-12))
+    room = room * (0.00045 / rms)
+    fade = min(int(rate * 0.006), num_frames // 3)
+    if fade > 0:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        room[:fade] *= ramp
+        room[-fade:] *= ramp[::-1]
+    return np.clip(room * 32767.0, -32767, 32767).astype(np.int16).tobytes()
+
+
+_TTS_MOOD: dict[str, bool] = {"night_mode": False, "cinema_mode": False}
+_PROSODY_TAG_RE = re.compile(r"^\s*\[(warm|dry|soft|urgent|curious|cheerful)\]\s*", re.IGNORECASE)
+_ANY_PROSODY_TAG_RE = re.compile(r"\[(?:warm|dry|soft|urgent|curious|cheerful)\]\s*", re.IGNORECASE)
+
+
+def _select_prosody_profile(raw_text: str) -> tuple[str, dict]:
+    """Strip mood tags and derive per-utterance Piper & intonation contour parameters."""
+    text = (raw_text or "").strip()
+    tag = ""
+    m = _PROSODY_TAG_RE.match(text)
+    if m:
+        tag = m.group(1).lower()
+        text = text[m.end():].strip()
+    text = _ANY_PROSODY_TAG_RE.sub("", text).strip()
+
+    hr = datetime.now().hour
+    is_night = bool(_TTS_MOOD.get("night_mode") or hr >= 23 or hr < 6)
+    is_q = text.endswith("?")
+    is_ex = text.endswith("!")
+    has_dash_pause = ("..." in text or "…" in text or " — " in text or " – " in text)
+    low = text.lower()
+
+    # Baseline Baranov expressive tuning
+    prof = {
+        "tag": tag or "neutral",
+        "len": 0.97,
+        "ns": 0.52,
+        "nw": 0.41,
+        "tail_st": -0.25,
+        "target_sil_ms": 230,
+        "gain_mult": 1.0,
+        "warm_lpf": False,
+    }
+
+    if tag == "soft" or (not tag and is_night):
+        prof.update({
+            "tag": "soft",
+            "len": 1.06 if not is_q else 1.01,
+            "ns": 0.39 if not is_q else 0.46,
+            "nw": 0.33,
+            "tail_st": 0.55 if is_q else -0.30,
+            "target_sil_ms": 280,
+            "gain_mult": 0.80,
+            "warm_lpf": True,
+        })
+    elif tag == "urgent" or (not tag and re.search(r"\b(тревог\w*|внимание|незнаком\w*|посторонн\w*|опасн\w*|пожар|протечк\w*)\b", low)):
+        prof.update({"tag": "urgent", "len": 0.89, "ns": 0.56, "nw": 0.42, "tail_st": 0.05, "target_sil_ms": 165, "gain_mult": 1.08})
+    elif tag == "dry":
+        prof.update({"len": 1.01, "ns": 0.55, "nw": 0.43, "tail_st": -0.35, "target_sil_ms": 285})
+    elif tag == "curious":
+        prof.update({"len": 0.92, "ns": 0.62, "nw": 0.46, "tail_st": 0.80 if is_q else 0.30, "target_sil_ms": 195})
+    elif tag == "cheerful":
+        prof.update({"len": 0.95, "ns": 0.62, "nw": 0.46, "tail_st": 0.70 if is_q else 0.32, "target_sil_ms": 195})
+    elif tag == "warm" or re.search(r"\b(доброе\s+утро|приятного|спокойной\s+ночи|отличного\s+дня|рад\s+помочь)\b", low):
+        prof.update({"tag": "warm", "len": 0.97, "ns": 0.52, "nw": 0.40, "tail_st": 0.60 if is_q else 0.12, "target_sil_ms": 245, "warm_lpf": True})
+    elif is_q:
+        prof.update({"tag": "question", "len": 0.93, "ns": 0.56, "nw": 0.42, "tail_st": 0.72, "target_sil_ms": 210})
+    elif is_ex:
+        prof.update({"tag": "exclaim", "len": 0.92, "ns": 0.58, "nw": 0.44, "tail_st": 0.20, "target_sil_ms": 200})
+    elif has_dash_pause:
+        prof.update({"tag": "reflective", "len": 1.00, "ns": 0.50, "nw": 0.40, "tail_st": -0.20, "target_sil_ms": 275})
+
+    if _TTS_MOOD.get("cinema_mode") and prof["tag"] != "urgent":
+        prof["gain_mult"] = min(prof["gain_mult"], 0.85)
+        prof["warm_lpf"] = True
+
+    prof["speaker"] = f"prosody:len={prof['len']:.2f},ns={prof['ns']:.2f},nw={prof['nw']:.2f}"
+    return text, prof
+
+
+def _prepare_piper_text(text: str) -> str:
+    """Turn dashes/ellipses into explicit prosodic pauses so espeak-ng phrases naturally."""
+    t = re.sub(r"\s+[—–-]\s+", "; ", text)
+    t = t.replace("…", "...")
+    return t.strip()
+
+
+def _apply_intonation_contour(samples: np.ndarray, sr: int, tail_semitones: float) -> np.ndarray:
+    """Smoothly shift pitch at the end of active speech (up on '?', gently down on '.') via COLA OLA."""
+    if abs(tail_semitones) < 0.08 or len(samples) < int(sr * 0.42):
+        return samples
+    x = samples.astype(np.float32) / 32768.0
+    active = np.where(np.abs(x) > 0.015)[0]
+    if len(active) < int(sr * 0.35):
+        return samples
+    end_idx = min(len(x), int(active[-1]) + int(sr * 0.03))
+    tail_len = min(int(sr * 0.26), int(end_idx * 0.42))
+    start_idx = max(0, end_idx - tail_len)
+    seg = x[start_idx:end_idx]
+    if len(seg) < int(sr * 0.14):
+        return samples
+
+    win_n = max(256, int(sr * 0.036))
+    if win_n % 2 == 1:
+        win_n += 1
+    hop = max(64, win_n // 4)
+    if len(seg) <= win_n + hop:
+        return samples
+
+    hann = np.hanning(win_n).astype(np.float32)
+    out_seg = np.zeros(len(seg), dtype=np.float32)
+    w_sum = np.zeros(len(seg), dtype=np.float32)
+
+    for pos in range(0, len(seg) - win_n + 1, hop):
+        prog = pos / max(1, (len(seg) - win_n))
+        ramp = 0.5 * (1.0 - np.cos(np.pi * prog))
+        st = tail_semitones * ramp
+        ratio = float(2.0 ** (st / 12.0))
+        grain = seg[pos : pos + win_n]
+        # Resample grain around center without changing frame window length
+        center = (win_n - 1) * 0.5
+        idx_grid = center + (np.arange(win_n, dtype=np.float32) - center) * ratio
+        idx_grid = np.clip(idx_grid, 0.0, float(win_n - 1))
+        shifted = np.interp(idx_grid, np.arange(win_n, dtype=np.float32), grain).astype(np.float32)
+        out_seg[pos : pos + win_n] += shifted * (hann * hann)
+        w_sum[pos : pos + win_n] += (hann * hann)
+
+    valid = w_sum > 1e-4
+    blended = seg.copy()
+    blended[valid] = out_seg[valid] / w_sum[valid]
+    # Smooth 20ms crossfade at tail entry so boundary is completely seamless
+    cf = min(int(sr * 0.022), len(seg) // 3)
+    if cf > 0:
+        alpha = np.linspace(0.0, 1.0, cf, dtype=np.float32)
+        blended[:cf] = seg[:cf] * (1.0 - alpha) + blended[:cf] * alpha
+
+    out = x.copy()
+    out[start_idx:end_idx] = blended
+    return np.clip(out * 32767.0, -32767, 32767).astype(np.int16)
 
 
 def _peaking_biquad_sos(freq_hz: float, gain_db: float, q: float, sr: int) -> np.ndarray:
@@ -400,29 +553,35 @@ _DEESSER_SOS_CACHE: dict[int, np.ndarray] = {}
 _ER_SOS_CACHE: dict[int, np.ndarray] = {}
 
 
-def apply_studio_jarvis_dsp(samples: np.ndarray, sr: int, is_piper: bool = True) -> np.ndarray:
+def apply_studio_jarvis_dsp(
+    samples: np.ndarray,
+    sr: int,
+    is_piper: bool = True,
+    gain_mult: float = 1.0,
+    warm_lpf: bool = False,
+) -> np.ndarray:
     """Apply LTAS-matched studio Baranov EQ, de-esser, micro-ambience, and steady global loudness."""
     if len(samples) < 64:
         return samples
     x = samples.astype(np.float64) / 32768.0
-    cache_key = (sr, is_piper)
+    cache_key = (sr, is_piper, bool(warm_lpf))
     if cache_key not in _SOS_CACHE:
         if is_piper:
             hp = butter(2, 95.0, btype="highpass", fs=sr, output="sos")
-            trim_mud = _peaking_biquad_sos(190.0, -1.9, 0.9, sr)
+            trim_mud = _peaking_biquad_sos(190.0, -1.9 if not warm_lpf else -1.0, 0.9, sr)
             debox = _peaking_biquad_sos(360.0, -0.6, 1.1, sr)
             denasal = _peaking_biquad_sos(1650.0, -2.8, 0.85, sr)
-            deharsh = _peaking_biquad_sos(2850.0, -1.5, 1.1, sr)
-            silk = _peaking_biquad_sos(4800.0, 0.3, 0.9, sr)
-            air = _peaking_biquad_sos(6800.0, 1.4, 0.85, sr)
+            deharsh = _peaking_biquad_sos(2850.0, -1.5 if not warm_lpf else -2.6, 1.1, sr)
+            silk = _peaking_biquad_sos(4800.0, 0.3 if not warm_lpf else -1.8, 0.9, sr)
+            air = _peaking_biquad_sos(6800.0, 1.4 if not warm_lpf else -3.2, 0.85, sr)
             _SOS_CACHE[cache_key] = np.vstack([hp, trim_mud, debox, denasal, deharsh, silk, air])
         else:
             hp = butter(2, 75.0, btype="highpass", fs=sr, output="sos")
             low_warm = _peaking_biquad_sos(155.0, 1.2, 1.0, sr)
             debox = _peaking_biquad_sos(360.0, -1.5, 1.1, sr)
             dehollow = _peaking_biquad_sos(820.0, -0.6, 1.3, sr)
-            presence = _peaking_biquad_sos(2850.0, 1.0, 1.1, sr)
-            air = _peaking_biquad_sos(7200.0, 0.8, 0.9, sr)
+            presence = _peaking_biquad_sos(2850.0, 1.0 if not warm_lpf else -1.2, 1.1, sr)
+            air = _peaking_biquad_sos(7200.0, 0.8 if not warm_lpf else -2.5, 0.9, sr)
             _SOS_CACHE[cache_key] = np.vstack([hp, low_warm, debox, dehollow, presence, air])
 
     y = sosfilt(_SOS_CACHE[cache_key], x)
@@ -441,7 +600,7 @@ def apply_studio_jarvis_dsp(samples: np.ndarray, sr: int, is_piper: bool = True)
 
         win_g = max(1, int(sr * 0.025))
         env_g = np.sqrt(np.convolve(y ** 2, np.ones(win_g) / win_g, mode="same") + 1e-12)
-        gate = np.clip((env_g - 0.0025) / 0.0055, 0.18, 1.0)
+        gate = np.clip((env_g - 0.0020) / 0.0050, 0.55, 1.0)
         y = y * gate
 
         d1, d2 = int(sr * 0.011), int(sr * 0.019)
@@ -460,7 +619,7 @@ def apply_studio_jarvis_dsp(samples: np.ndarray, sr: int, is_piper: bool = True)
     rms = float(np.sqrt(np.mean(y[active] ** 2))) if np.any(active) else float(np.sqrt(np.mean(y ** 2) + 1e-12))
     target_rms = 0.142 if is_piper else 0.145
     if rms > 0.005:
-        gain = min(2.2, max(0.5, target_rms / rms))
+        gain = min(2.2, max(0.5, target_rms / rms)) * max(0.4, min(1.25, float(gain_mult)))
         y = y * gain
 
     # Gentle soft-knee limiter only (prevents clipping without pumping quiet syllables)
@@ -525,7 +684,7 @@ class VoiceRegistry:
                 core = (core.astype(np.float32) * scale).astype(np.int16)
 
             core = apply_studio_jarvis_dsp(core, sr, is_piper=False)
-            lead_b = make_silence(0.05, sr, channels, width)
+            lead_b = make_silence(0.18, sr, channels, width)
             trail_b = make_silence(0.06, sr, channels, width)
             padded_frames = lead_b + core.tobytes() + trail_b
 
@@ -651,6 +810,32 @@ class VoiceRegistry:
             "43_nochnoy_off.wav": ["ночной режим выключил вернул обычный звук"],
             "44_kino_on.wav": ["включаю режим кино приглушаю свет и не буду отвлекать уведомлениями"],
             "45_kino_off.wav": ["режим кино отключил если что я на связи"],
+            "46_sekundu.wav": ["секунду", "одну секунду", "секундочку"],
+            "47_tak_seychas_posmotrim.wav": ["так сейчас посмотрим", "сейчас посмотрим", "так сейчас гляну", "сейчас гляну"],
+            "48_hm_lyubopytno.wav": ["хм любопытно", "любопытно"],
+            "49_dayte_ka_proverit.wav": ["дайте ка проверить", "сейчас проверю", "проверяю"],
+            "50_ponyal_vas.wav": ["понял вас сэр", "понял вас"],
+            "51_interesny_vopros.wav": ["интересный вопрос"],
+            "52_khorosho_ser.wav": ["хорошо сэр", "хорошо"],
+            "53_aga_seychas.wav": ["ага сейчас гляну", "ага сейчас"],
+            "54_vot_chto_nashlos.wav": ["вот что нашлось", "вот что удалось найти"],
+            "55_minutu_proveryayu.wav": ["минуту проверяю", "минутку проверяю"],
+            "56_da_slushayu.wav": ["да слушаю"],
+            "57_slushayu_vas.wav": ["слушаю вас"],
+            "58_seychas_razberemsya.wav": ["сейчас разберемся", "сейчас разберусь"],
+            "59_chto_zh_davayte.wav": ["что ж давайте посмотрим", "давайте посмотрим"],
+            "60_hmm_khoroshiy_vopros.wav": ["хм хороший вопрос", "хороший вопрос"],
+            "61_v_obshchem_tak.wav": ["в общем дело такое", "дело такое"],
+            "62_kstaty_lyubopytno.wav": ["кстати любопытная штука", "любопытная штука"],
+            "63_chestno_govorya.wav": ["честно говоря"],
+            "64_nu_smotrite.wav": ["ну смотрите"],
+            "65_tak_ya_uzhe_smotryu.wav": ["так я уже смотрю", "я уже смотрю"],
+            "66_odnu_minutku.wav": ["одну минутку", "минутку"],
+            "67_ne_budu_tyanut.wav": ["не буду тянуть"],
+            "68_na_samom_dele.wav": ["на самом деле все просто"],
+            "69_esli_korotko.wav": ["если коротко"],
+            "70_otlichnyy_vopros.wav": ["отличный вопрос"],
+            "71_proveril_vot_chto.wav": ["проверил вот что есть"],
         }
 
         if VOICEPACK_DIR.exists():
@@ -701,10 +886,103 @@ class VoiceRegistry:
 
 registry = VoiceRegistry()
 
-async def _wyoming_tts_raw(host: str, port: int, text: str, voice_name: str) -> tuple[bytearray, int, int, int]:
+_OPENING_FILLER_PHRASES = sorted(
+    [
+        "минуту сэр уточняю информацию",
+        "минуту проверяю",
+        "минутку проверяю",
+        "так сейчас посмотрим",
+        "сейчас посмотрим",
+        "так сейчас гляну",
+        "ага сейчас гляну",
+        "дайте ка проверить",
+        "сейчас проверю",
+        "хм любопытно",
+        "хм интересно",
+        "интересный вопрос",
+        "понял вас сэр",
+        "понял вас",
+        "если коротко",
+        "признаться",
+        "скажу так",
+        "знаете",
+        "угу понял",
+        "угу слушаю",
+        "угу на связи",
+        "да слушаю",
+        "я здесь говорите",
+        "слушаю вас",
+        "одну секунду",
+        "секундочку",
+        "секунду",
+        "хорошо сэр",
+        "вот что нашлось",
+        "вот что удалось найти",
+        "доброе утро сэр",
+        "доброе утро",
+        "добрый день сэр",
+        "добрый вечер сэр",
+        "на самом деле все просто",
+        "что ж давайте посмотрим",
+        "кстати любопытная штука",
+        "проверил вот что есть",
+        "в общем дело такое",
+        "сейчас разберемся",
+        "сейчас разберусь",
+        "давайте посмотрим",
+        "хм хороший вопрос",
+        "так я уже смотрю",
+        "любопытная штука",
+        "отличный вопрос",
+        "хороший вопрос",
+        "честно говоря",
+        "не буду тянуть",
+        "я уже смотрю",
+        "одну минутку",
+        "дело такое",
+        "ну смотрите",
+        "минутку",
+    ],
+    key=len,
+    reverse=True,
+)
+
+
+def _match_opening_filler(raw_text: str):
+    """If raw_text starts with a pre-rendered Baranov opening filler, return (audio_entry, remainder)."""
+    clean_raw, _ = _select_prosody_profile(raw_text)
+    if not clean_raw:
+        return None
+    # Allow matching the first short clause (up to first strong break) or known phrase prefix
+    norm_full = normalize_text(clean_raw)
+    for key in _OPENING_FILLER_PHRASES:
+        if norm_full == key:
+            entry = registry.get_audio(key)
+            if entry is not None:
+                return entry, ""
+        elif norm_full.startswith(key + " "):
+            entry = registry.get_audio(key)
+            if entry is None:
+                continue
+            words_n = len(key.split())
+            # Strip the matching N leading words + trailing punctuation from clean_raw
+            word_pat = r"^\s*" + r"\W+".join([r"[\wёЁ-]+"] * words_n) + r"[\s.,!?\u2026—–:-]*"
+            rem = re.sub(word_pat, "", clean_raw, count=1).strip()
+            if rem:
+                return entry, rem
+    return None
+
+
+async def _wyoming_tts_raw(
+    host: str,
+    port: int,
+    text: str,
+    voice_name: str,
+    speaker: str | None = None,
+) -> tuple[bytearray, int, int, int]:
     client = AsyncClient.from_uri(f"tcp://{host}:{port}")
     await client.connect()
-    await client.write_event(Synthesize(text=text, voice=SynthesizeVoice(name=voice_name)).event())
+    await client.write_event(Synthesize(text=text, voice=SynthesizeVoice(name=voice_name, speaker=speaker)).event())
     sr, width, channels = 22050, 2, 1
     all_pcm = bytearray()
     while True:
@@ -724,14 +1002,35 @@ async def _wyoming_tts_raw(host: str, port: int, text: str, voice_name: str) -> 
     return all_pcm, sr, channels, width
 
 
-async def synthesize_piper(text: str) -> tuple[bytes, int, int, int]:
-    """Synthesize Russian/mixed text cleanly via Baranov Piper."""
+async def synthesize_piper(text: str, prosody_speaker: str | None = None) -> tuple[bytes, int, int, int]:
+    """Synthesize Russian/mixed text cleanly via Baranov Piper with per-utterance prosody."""
     try:
-        stressed_text = put_acute_stress(text)
-        return await _wyoming_tts_raw(PIPER_HOST, PIPER_PORT, stressed_text, "ru_RU-baranov-medium")
+        prepared = _prepare_piper_text(text)
+        stressed_text = put_acute_stress(prepared)
+        return await _wyoming_tts_raw(
+            PIPER_HOST,
+            PIPER_PORT,
+            stressed_text,
+            "ru_RU-baranov-medium",
+            speaker=prosody_speaker,
+        )
     except Exception as e:
         logger.error(f"Piper error: {e}")
         return bytearray(), 22050, 1, 2
+
+
+def _shape_piper_pcm(raw_pcm: bytes, sr: int, prof: dict) -> np.ndarray:
+    arr = np.frombuffer(raw_pcm, dtype=np.int16).copy()
+    arr = compress_pauses(arr, sr, target_sil_ms=int(prof.get("target_sil_ms", 230)))
+    arr = apply_studio_jarvis_dsp(
+        arr,
+        sr,
+        is_piper=True,
+        gain_mult=float(prof.get("gain_mult", 1.0)),
+        warm_lpf=bool(prof.get("warm_lpf", False)),
+    )
+    arr = _apply_intonation_contour(arr, sr, float(prof.get("tail_st", 0.0)))
+    return arr
 
 class JarvisGatewayHandler(AsyncEventHandler):
     def __init__(self, *args, **kwargs):
@@ -743,17 +1042,24 @@ class JarvisGatewayHandler(AsyncEventHandler):
         self.stream_width = 2
         self.text_buffer = ""
         self.filler_streamed = False
+        self.current_mood_tag = ""
         self.stream_queue: asyncio.Queue[str | None] | None = None
         self.stream_worker: asyncio.Task | None = None
         self.stream_write_lock = asyncio.Lock()
 
     async def _emit_piper_segment(self, text_piece: str, add_lead_pause: bool = False) -> None:
-        rem_pcm, rem_sr, _, _ = await synthesize_piper(text_piece)
+        m_tag = _PROSODY_TAG_RE.match(text_piece or "")
+        if m_tag:
+            self.current_mood_tag = m_tag.group(1).lower()
+        elif self.current_mood_tag and text_piece.strip():
+            text_piece = f"[{self.current_mood_tag}] {text_piece}"
+        clean_piece, prof = _select_prosody_profile(text_piece)
+        if not clean_piece:
+            return
+        rem_pcm, rem_sr, _, _ = await synthesize_piper(clean_piece, prosody_speaker=prof["speaker"])
         if len(rem_pcm) == 0:
             return
-        arr_rem = np.frombuffer(rem_pcm, dtype=np.int16).copy()
-        arr_rem = compress_pauses(arr_rem, rem_sr)
-        arr_rem = apply_studio_jarvis_dsp(arr_rem, rem_sr, is_piper=True)
+        arr_rem = _shape_piper_pcm(rem_pcm, rem_sr, prof)
         if rem_sr != self.stream_sr:
             g = int(np.gcd(rem_sr, self.stream_sr))
             arr_rem = np.clip(
@@ -764,10 +1070,11 @@ class JarvisGatewayHandler(AsyncEventHandler):
 
         audio_bytes = arr_rem.tobytes()
         if add_lead_pause:
-            audio_bytes = make_silence(0.06, self.stream_sr, self.stream_channels, self.stream_width) + audio_bytes
+            audio_bytes = make_silence(0.090, self.stream_sr, self.stream_channels, self.stream_width) + audio_bytes
 
         async with self.stream_write_lock:
             if not self.stream_start_sent:
+                audio_bytes = make_silence(0.18, self.stream_sr, self.stream_channels, self.stream_width) + audio_bytes
                 await self.write_event(
                     AudioStart(rate=self.stream_sr, width=self.stream_width, channels=self.stream_channels, timestamp=None).event()
                 )
@@ -802,6 +1109,8 @@ class JarvisGatewayHandler(AsyncEventHandler):
         while True:
             m = re.match(r"^\s*(.+?[.!?]+(?:\s+|$))(.*)$", self.text_buffer, flags=re.S)
             if not m:
+                break
+            if "[" in m.group(1) and "]" not in m.group(1):
                 break
             cand = m.group(1).strip()
             rest = m.group(2)
@@ -876,6 +1185,7 @@ class JarvisGatewayHandler(AsyncEventHandler):
             self.stream_width = 2
             self.text_buffer = ""
             self.filler_streamed = False
+            self.current_mood_tag = ""
             self.stream_queue = asyncio.Queue()
             self.stream_worker = asyncio.create_task(self._run_stream_worker())
             logger.info(f"SynthesizeStart: voice={stream_start.voice}")
@@ -887,12 +1197,19 @@ class JarvisGatewayHandler(AsyncEventHandler):
             norm_chunk = normalize_text(chunk_text)
             logger.info(f"SynthesizeChunk: '{chunk_text}' (norm: '{norm_chunk}')")
 
-            # Check if this chunk is the Baranov filler phrase
-            filler_key = "минуту сэр уточняю информацию"
-            if not self.filler_streamed and (norm_chunk.startswith(filler_key) or ("минуту" in norm_chunk and "информац" in norm_chunk)):
-                filler_entry = registry.get_audio(filler_key)
-                if filler_entry is not None:
-                    filler_pcm, sr, channels, width = filler_entry
+            # Strip/save leading mood tag before filler match so "[dry] Хм, любопытно…" hits F5 filler
+            combined_head = chunk_text
+            m_lead_tag = _PROSODY_TAG_RE.match(combined_head)
+            if m_lead_tag:
+                self.current_mood_tag = m_lead_tag.group(1).lower()
+                combined_head = combined_head[m_lead_tag.end():]
+            # Check if opening chunk matches a pre-rendered Baranov filler phrase
+            if not self.filler_streamed:
+                filler_hit = _match_opening_filler(combined_head)
+                if filler_hit is not None:
+                    chunk_text = combined_head
+                if filler_hit is not None:
+                    (filler_pcm, sr, channels, width), rem_in_chunk = filler_hit
                     self.stream_sr = sr
                     self.stream_channels = channels
                     self.stream_width = width
@@ -909,7 +1226,9 @@ class JarvisGatewayHandler(AsyncEventHandler):
 
                     self.filler_streamed = True
                     logger.info(f"[STREAM FILLER HIT] Streamed Baranov filler in 0ms ({len(filler_pcm)} bytes)")
-                    return True
+                    if not rem_in_chunk:
+                        return True
+                    chunk_text = rem_in_chunk
 
             # Accumulate tokens and queue completed sentences immediately
             self.text_buffer += chunk_text
@@ -958,69 +1277,81 @@ class JarvisGatewayHandler(AsyncEventHandler):
             text = synthesize.text.strip()
             logger.info(f"Synthesize non-stream request: '{text}'")
 
-            # 1. Exact match in VoiceRegistry (e.g. smart home commands)
-            audio_entry = registry.get_audio(text)
+            # 1. Exact match in VoiceRegistry (smart home commands + F5-TTS prerendered phrases)
+            clean_text, prof = _select_prosody_profile(text)
+            audio_entry = registry.get_audio(clean_text or text)
             if audio_entry is not None:
                 pcm_bytes, sr, channels, width = audio_entry
-                logger.info(f"[JARVIS HIT] Streaming Baranov voice for '{text}' ({len(pcm_bytes)} bytes)")
+                logger.info(f"[JARVIS HIT] Streaming Baranov voice for '{clean_text}' ({len(pcm_bytes)} bytes)")
                 await self.stream_audio_bytes(pcm_bytes, sr, channels, width)
                 return True
 
-            # 2. Compound match: Baranov filler + Piper details
-            norm_text = normalize_text(text)
-            filler_key = "минуту сэр уточняю информацию"
-            if norm_text.startswith(filler_key):
-                filler_entry = registry.get_audio(filler_key)
-                if filler_entry is not None:
-                    filler_pcm, filler_sr, filler_ch, filler_w = filler_entry
-                    remainder = re.sub(r'^(минуту|минутку)[,\s]+(сэр)[,\s]+(уточняю информацию)[.!\s,]*', '', text, flags=re.IGNORECASE).strip()
-                    logger.info(f"[COMPOUND HIT] Baranov filler + remainder: '{remainder}'")
-                    
-                    if remainder:
-                        rem_pcm, rem_sr, rem_ch, rem_w = await synthesize_piper(remainder)
-                        if len(rem_pcm) > 0:
-                            arr_rem = np.frombuffer(rem_pcm, dtype=np.int16).copy()
-                            arr_rem = compress_pauses(arr_rem, rem_sr)
-                            arr_rem = apply_studio_jarvis_dsp(arr_rem, rem_sr, is_piper=True)
-                            if rem_sr != filler_sr:
-                                g = int(np.gcd(rem_sr, filler_sr))
-                                arr_rem = np.clip(
-                                    scipy.signal.resample_poly(arr_rem.astype(np.float32), filler_sr // g, rem_sr // g),
-                                    -32767,
-                                    32767,
-                                ).astype(np.int16)
+            # 2. Compound match: any pre-rendered Baranov opening filler + prosody Piper details
+            norm_text = normalize_text(clean_text or text)
+            filler_hit = _match_opening_filler(text)
+            if filler_hit is not None:
+                (filler_pcm, filler_sr, filler_ch, filler_w), remainder = filler_hit
+                logger.info(f"[COMPOUND HIT] Baranov filler + remainder ({prof['tag']}): '{remainder}'")
 
-                            pause = make_silence(0.06, filler_sr, filler_ch, filler_w)
-                            full_audio = filler_pcm + pause + arr_rem.tobytes()
-                        else:
-                            full_audio = filler_pcm
+                if remainder:
+                    rem_clean, rem_prof = _select_prosody_profile(remainder)
+                    rem_pcm, rem_sr, _, _ = await synthesize_piper(rem_clean, prosody_speaker=rem_prof["speaker"])
+                    if len(rem_pcm) > 0:
+                        arr_rem = _shape_piper_pcm(rem_pcm, rem_sr, rem_prof)
+                        if rem_sr != filler_sr:
+                            g = int(np.gcd(rem_sr, filler_sr))
+                            arr_rem = np.clip(
+                                scipy.signal.resample_poly(arr_rem.astype(np.float32), filler_sr // g, rem_sr // g),
+                                -32767,
+                                32767,
+                            ).astype(np.int16)
+
+                        pause = make_silence(0.090, filler_sr, filler_ch, filler_w)
+                        full_audio = filler_pcm + pause + arr_rem.tobytes()
                     else:
                         full_audio = filler_pcm
-                    
-                    await self.stream_audio_bytes(full_audio, filler_sr, filler_ch, filler_w)
-                    logger.info(f"[COMPOUND DONE] Streamed {len(full_audio)} bytes")
-                    return True
+                else:
+                    full_audio = filler_pcm
 
-            # 3. Tuned Baranov Piper + Studio DSP + disk cache fallback
-            logger.info(f"[PIPER PROXY] '{text}' synthesizing via Piper (Baranov + Studio DSP)...")
-            all_pcm, piper_sr, piper_channels, piper_width = await synthesize_piper(text)
+                await self.stream_audio_bytes(full_audio, filler_sr, filler_ch, filler_w)
+                logger.info(f"[COMPOUND DONE] Streamed {len(full_audio)} bytes")
+                return True
+
+            # 2b. Multi-mood non-stream split when reply shifts tags mid-answer ("[dry] ... [curious] ...")
+            if len(_ANY_PROSODY_TAG_RE.findall(text)) >= 2 and not filler_hit:
+                parts_tag = re.split(r"(?=\[(?:warm|dry|soft|urgent|curious|cheerful)\])", text, flags=re.IGNORECASE)
+                parts_tag = [x.strip() for x in parts_tag if x.strip()]
+                if len(parts_tag) >= 2:
+                    logger.info(f"[MULTI-MOOD] Splitting {len(parts_tag)} segments")
+                    segs = []
+                    out_sr = 22050
+                    for seg_txt in parts_tag:
+                        sc, sp = _select_prosody_profile(seg_txt)
+                        if not sc:
+                            continue
+                        spcm, ssr, _, _ = await synthesize_piper(sc, prosody_speaker=sp["speaker"])
+                        if len(spcm) > 0:
+                            out_sr = ssr
+                            segs.append(_shape_piper_pcm(spcm, ssr, sp).tobytes())
+                    if segs:
+                        gap = make_silence(0.095, out_sr, 1, 2)
+                        joined = make_silence(0.20, out_sr, 1, 2) + gap.join(segs) + make_silence(0.14, out_sr, 1, 2)
+                        await self.stream_audio_bytes(joined, out_sr, 1, 2)
+                        return True
+
+            # 3. Tuned Baranov Piper + Dynamic Prosody + Intonation Contour + Studio DSP
+            logger.info(f"[PIPER PROSODY:{prof['tag']}] '{clean_text}' synthesizing...")
+            all_pcm, piper_sr, piper_channels, piper_width = await synthesize_piper(
+                clean_text, prosody_speaker=prof["speaker"]
+            )
 
             if len(all_pcm) > 0:
-                arr = np.frombuffer(all_pcm, dtype=np.int16).copy()
-                arr = compress_pauses(arr, piper_sr)
-                arr = apply_studio_jarvis_dsp(arr, piper_sr, is_piper=True)
-                fade_len = min(int(0.012 * piper_sr), len(arr) // 4)
-                if fade_len > 0:
-                    fade_in = (0.5 * (1.0 - np.cos(np.linspace(0, np.pi, fade_len)))).astype(np.float32)
-                    fade_out = (0.5 * (1.0 + np.cos(np.linspace(0, np.pi, fade_len)))).astype(np.float32)
-                    arr[:fade_len] = (arr[:fade_len].astype(np.float32) * fade_in).astype(np.int16)
-                    arr[-fade_len:] = (arr[-fade_len:].astype(np.float32) * fade_out).astype(np.int16)
-
-                lead_b = make_silence(0.08, piper_sr, piper_channels, piper_width)
+                arr = _shape_piper_pcm(all_pcm, piper_sr, prof)
+                lead_b = make_silence(0.20, piper_sr, piper_channels, piper_width)
                 trail_b = make_silence(0.14, piper_sr, piper_channels, piper_width)
                 full_audio = lead_b + arr.tobytes() + trail_b
 
-                if len(norm_text) <= 220:
+                if len(norm_text) <= 220 and prof["tag"] not in ("soft",) and not prof.get("warm_lpf"):
                     h_v6 = hashlib.md5(f"{norm_text}_v6".encode()).hexdigest()
                     save_pcm_to_wav(CACHE_DIR / f"{h_v6}.wav", arr.tobytes(), piper_sr, piper_channels, piper_width)
                     registry.audio_db[norm_text] = (full_audio, piper_sr, piper_channels, piper_width)
@@ -1029,7 +1360,7 @@ class JarvisGatewayHandler(AsyncEventHandler):
                     registry.runtime_keys.add(norm_text)
 
                 await self.stream_audio_bytes(full_audio, piper_sr, piper_channels, piper_width)
-                logger.info(f"[PIPER PROXY DONE] Streamed {len(full_audio)} bytes for '{text}'")
+                logger.info(f"[PIPER PROSODY DONE:{prof['tag']}] Streamed {len(full_audio)} bytes for '{clean_text}'")
             return True
 
         return True
@@ -1046,6 +1377,101 @@ def _purge_runtime_cache() -> None:
             wav_p.unlink()
         except Exception:
             pass
+
+
+_PRERENDER_QUEUE: asyncio.Queue[dict] | None = None
+_PRERENDER_WORKER_PATH = Path("/app/f5_prerender_worker.py")
+
+
+async def _prerender_loop() -> None:
+    """Run local F5-TTS Baranov pre-render jobs in an isolated worker that exits when idle."""
+    global _PRERENDER_QUEUE
+    assert _PRERENDER_QUEUE is not None
+    proc: asyncio.subprocess.Process | None = None
+
+    async def _close_proc() -> None:
+        nonlocal proc
+        if proc is None:
+            return
+        try:
+            if proc.stdin and not proc.stdin.is_closing():
+                proc.stdin.write(b"__EXIT__\n")
+                await proc.stdin.drain()
+                proc.stdin.close()
+            await asyncio.wait_for(proc.wait(), timeout=6.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        proc = None
+        logger.info("F5-TTS background prerender worker exited (RAM freed)")
+
+    while True:
+        try:
+            timeout = 25.0 if proc is not None else None
+            job = await asyncio.wait_for(_PRERENDER_QUEUE.get(), timeout=timeout)
+        except asyncio.TimeoutError:
+            await _close_proc()
+            continue
+
+        text = str(job.get("text") or "").strip()
+        if not text:
+            continue
+        clean_t, _ = _select_prosody_profile(text)
+        norm = normalize_text(clean_t)
+        if not norm or registry.get_audio(clean_t) is not None:
+            continue
+        if not _PRERENDER_WORKER_PATH.exists():
+            logger.warning("f5_prerender_worker.py missing; skipping F5 prerender")
+            continue
+
+        try:
+            if proc is None or proc.returncode is not None:
+                logger.info("Starting on-demand F5-TTS background worker...")
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    str(_PRERENDER_WORKER_PATH),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                ready_ok = False
+                for _ in range(25):
+                    ready_line = await asyncio.wait_for(proc.stdout.readline(), timeout=60.0)
+                    if not ready_line:
+                        break
+                    if b'"ready": true' in ready_line or b'"ready":true' in ready_line:
+                        ready_ok = True
+                        break
+                if not ready_ok:
+                    logger.warning("F5 worker failed startup: %s", ready_line)
+                    await _close_proc()
+                    continue
+
+            h_v6 = hashlib.md5(f"{norm}_v6".encode()).hexdigest()
+            raw_wav = CACHE_DIR / f"_f5raw_{h_v6}.wav"
+            req_line = json.dumps({"text": clean_t, "out_wav": str(raw_wav)}, ensure_ascii=False) + "\n"
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(req_line.encode("utf-8"))
+            await proc.stdin.drain()
+            resp_line = await asyncio.wait_for(proc.stdout.readline(), timeout=75.0)
+            res = json.loads(resp_line.decode("utf-8", errors="ignore") or "{}")
+            if res.get("ok") and raw_wav.exists():
+                registry.load_wav(raw_wav, [norm, h_v6])
+                entry = registry.audio_db.get(norm)
+                if entry is not None:
+                    save_pcm_to_wav(CACHE_DIR / f"{h_v6}.wav", entry[0], entry[1], entry[2], entry[3])
+                try:
+                    raw_wav.unlink()
+                except Exception:
+                    pass
+                logger.info(f"[F5 PRERENDER DONE] '{clean_t[:50]}' in {res.get('sec')}s")
+            else:
+                logger.warning("F5 prerender job failed: %s", res)
+        except Exception as e:
+            logger.warning(f"F5 prerender worker error: {e}")
+            await _close_proc()
 
 
 async def _handle_http_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -1092,6 +1518,32 @@ async def _handle_http_client(reader: asyncio.StreamReader, writer: asyncio.Stre
                 resp_obj = {"ok": True, "deleted": w}
             else:
                 resp_obj = {"ok": False, "deleted": None}
+        elif method == "GET" and path == "/mood":
+            resp_obj = {"ok": True, **_TTS_MOOD}
+        elif method == "POST" and path == "/mood":
+            payload = json.loads(body.decode("utf-8") or "{}")
+            if "night_mode" in payload:
+                _TTS_MOOD["night_mode"] = bool(payload["night_mode"])
+            if "cinema_mode" in payload:
+                _TTS_MOOD["cinema_mode"] = bool(payload["cinema_mode"])
+            resp_obj = {"ok": True, **_TTS_MOOD}
+        elif method == "POST" and path == "/prerender":
+            payload = json.loads(body.decode("utf-8") or "{}")
+            txt = str(payload.get("text") or "").strip()
+            clean_t, _ = _select_prosody_profile(txt)
+            if not clean_t or len(clean_t) > 500:
+                status = "400 Bad Request"
+                resp_obj = {"ok": False, "error": "invalid_text_length"}
+            elif registry.get_audio(clean_t) is not None:
+                resp_obj = {"ok": True, "cached": True, "text": clean_t}
+            elif _PRERENDER_QUEUE is not None:
+                try:
+                    _PRERENDER_QUEUE.put_nowait({"text": clean_t})
+                    resp_obj = {"ok": True, "queued": True, "qsize": _PRERENDER_QUEUE.qsize()}
+                except asyncio.QueueFull:
+                    resp_obj = {"ok": False, "error": "queue_full"}
+            else:
+                resp_obj = {"ok": False, "error": "worker_not_initialized"}
         else:
             status = "404 Not Found"
             resp_obj = {"ok": False, "error": "not_found"}
@@ -1112,7 +1564,10 @@ async def _handle_http_client(reader: asyncio.StreamReader, writer: asyncio.Stre
 
 
 async def main():
+    global _PRERENDER_QUEUE
     await asyncio.to_thread(_get_ruaccent)
+    _PRERENDER_QUEUE = asyncio.Queue(maxsize=16)
+    asyncio.create_task(_prerender_loop())
     http_srv = await asyncio.start_server(_handle_http_client, "0.0.0.0", API_PORT)
     server = AsyncServer.from_uri(f"tcp://0.0.0.0:{SERVER_PORT}")
     logger.info(

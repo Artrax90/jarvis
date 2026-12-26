@@ -74,7 +74,7 @@ services:
       - ./data/gigaam:/data
     command:
       - --model
-      - rnnt
+      - v3_e2e_rnnt
       - --data-dir
       - /data
       - --device

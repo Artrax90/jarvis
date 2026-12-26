@@ -141,12 +141,55 @@ def format_weekdays_ru(weekdays: str) -> str:
     return ", ".join(WEEKDAY_NAMES.get(int(x), x) for x in weekdays.split(",") if x.isdigit())
 
 
-def parse_alarm_spec(text: str) -> dict | None:
+def parse_alarm_spec(text: str, now: datetime | None = None) -> dict | None:
+    now = now or datetime.now()
     t_low = text.lower()
-    hhmm = extract_hhmm(t_low)
-    if not hhmm:
-        return None
-    h, m, span = hhmm
+    # If user corrected themselves ("не в 2:22, а через 2:22" / "не на 02:22, а на 08:00"),
+    # keep ONLY the positive clause after "а " so the negated time never hijacks parsing.
+    m_corr = re.search(r"\bне\s+(?:в|на|через)\s+.+?,\s*а\s+(.+)$", t_low)
+    if not m_corr:
+        m_corr = re.search(r"\bне\s+(?:в|на|через)\s+[^,;]+?\s+а\s+((?:в|на|через)\s+.+)$", t_low)
+    if m_corr:
+        t_low = m_corr.group(1).strip()
+
+    rel_delay_sec: int | None = None
+    h: int | None = None
+    m: int | None = None
+
+    # 1. Relative "через H:MM" / "через H.MM" (e.g. "разбуди через 2:22" = in 2h 22m, NOT 02:22 AM!)
+    m_rel_hm = re.search(r"\bчерез\s+(\d{1,2})\s*[:.]\s*(\d{2})\b", t_low)
+    if m_rel_hm:
+        dh, dm = int(m_rel_hm.group(1)), int(m_rel_hm.group(2))
+        if 0 <= dh <= 23 and 0 <= dm <= 59 and (dh > 0 or dm > 0):
+            rel_delay_sec = dh * 3600 + dm * 60
+    # 2. Relative "через <duration words>" (e.g. "через 2 часа 22 минуты", "через полтора часа")
+    if rel_delay_sec is None and re.search(r"\bчерез\b", t_low):
+        dur = parse_duration_seconds(t_low)
+        if dur:
+            rel_delay_sec = dur
+
+    if rel_delay_sec is not None:
+        # Alarms check HH:MM at :00 seconds, so round to nearest minute (>= +1 min)
+        target_dt = now + timedelta(seconds=rel_delay_sec + (29 if rel_delay_sec >= 60 else 0))
+        if target_dt.strftime("%H:%M") == now.strftime("%H:%M"):
+            target_dt = now + timedelta(minutes=1)
+        h, m = target_dt.hour, target_dt.minute
+    else:
+        hhmm = extract_hhmm(t_low)
+        if hhmm:
+            h, m, _ = hhmm
+        elif re.search(r"\bразбуд\w*\b", t_low):
+            dur = parse_duration_seconds(t_low)
+            if not dur:
+                return None
+            rel_delay_sec = dur
+            target_dt = now + timedelta(seconds=dur + (29 if dur >= 60 else 0))
+            if target_dt.strftime("%H:%M") == now.strftime("%H:%M"):
+                target_dt = now + timedelta(minutes=1)
+            h, m = target_dt.hour, target_dt.minute
+        else:
+            return None
+
     weekdays = parse_weekdays(t_low)
 
     media_query = ""
@@ -190,6 +233,7 @@ def parse_alarm_spec(text: str) -> dict | None:
         "label": label,
         "media_query": media_query,
         "media_type": media_type,
+        "relative_sec": rel_delay_sec,
     }
 
 

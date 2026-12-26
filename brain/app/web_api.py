@@ -70,10 +70,19 @@ SETTINGS_DEFAULTS: dict[str, object] = {
     "speaker_board": "ESP32-S3-N16R8",
     "wake_word": "Джарвис",
     "wake_sensitivity": 86,
+    "frigate_url": "http://192.168.1.142:5000",
+    "go2rtc_url": "http://192.168.1.142:1984",
+    "mqtt_host": "192.168.1.142",
+    "mqtt_port": 1883,
+    "frigate_camera": "avtech",
+    "camera_cloud_vision": True,
+    "camera_stranger_alerts": False,
+    "camera_empty_home_alert": True,
+    "ha_offline_ignore": "wled, update., _favorite_current_song, backup_, _sda_disk_, _sda1_disk_, _sda2_disk_, _sda3_disk_, _sda4_disk_, _object_classification, _last_camera",
 }
 
-BOOL_KEYS = {"route_llm", "route_tg", "route_search"}
-INT_KEYS = {"tts_speed", "wake_sensitivity"}
+BOOL_KEYS = {"route_llm", "route_tg", "route_search", "camera_cloud_vision", "camera_stranger_alerts", "camera_empty_home_alert"}
+INT_KEYS = {"tts_speed", "wake_sensitivity", "mqtt_port"}
 
 
 def mask_secret(val: str) -> str:

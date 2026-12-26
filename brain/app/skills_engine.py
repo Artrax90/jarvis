@@ -243,9 +243,12 @@ async def _call_gemini_skill_author(spec_text: str, prev_error: str = "") -> dic
         "   - Вызвать сервис Home Assistant (свет, розетки, шторы, климат, WLED, медиаплееры): POST http://127.0.0.1:8787/ha/service с JSON {\"domain\": \"light\", \"service\": \"turn_on\", \"data\": {\"entity_id\": \"light.wled\", \"brightness_pct\": 60}, \"is_test\": bool(context.get(\"is_test\"))}\n"
         "   - Нарисовать картинку и отправить в Telegram: POST http://127.0.0.1:8787/media/imagine с JSON {\"prompt\": \"...\", \"caption\": \"...\", \"dry_run\": bool(context.get(\"is_test\"))}\n"
         "   - Отправить сообщение в Telegram: POST http://127.0.0.1:8787/telegram/send с JSON {\"text\": \"...\"} (только если not context.get(\"is_test\"))\n"
-        "   - Поиск в интернете (SearXNG): GET http://127.0.0.1:8080/search?q=<urlencode>&format=json"
+        "   - Покупки / расходы / база знаний / наблюдатели / интеграции / Docker:\n"
+        "     GET/POST http://127.0.0.1:8787/api/ui/shopping, /api/ui/expenses, /api/ui/knowledge?q=..., /api/ui/watchers, /api/ui/integrations, GET /api/ui/devops/docker\n"
+        "   - Поиск в интернете (SearXNG): GET http://127.0.0.1:8080/search?q=<urlencode>&format=json\n"
+        "7) Если у устройства/сервиса есть прямой HTTP/JSON REST API в локальной сети (например, WLED http://192.168.1.150/json/state с `psave` для сохранения реальных пресетов, роутер, камера, умная розетка, любой внешний API) — обращайся к нему НАПРЯМУЮ через urllib.request, НЕ ограничивайся только /ha/service и НЕ пиши заглушки."
     )
-    raw = await llm_generate_text(prompt, json_mode=True, max_tokens=900, temperature=0.25, timeout_sec=14.0)
+    raw = await llm_generate_text(prompt, json_mode=True, max_tokens=1400, temperature=0.25, timeout_sec=20.0)
     return _parse_json_obj(raw) if raw else None
 
 

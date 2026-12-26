@@ -106,6 +106,9 @@ export type JarvisUiState = {
   memories: MemoryItem[]
   memories_with_vectors: number
   pronunciations: Record<string, string>
+  artist_aliases?: ArtistAliasItem[]
+  backups?: BackupItem[]
+  frigate_watches?: FrigateWatchItem[]
   alarms: AlarmItem[]
   all_alarms?: AlarmItem[]
   reminders: ReminderItem[]
@@ -375,6 +378,22 @@ export const saveManagedServer = (payload: {
   auth_type?: string
 }) => apiJson<{ ok: boolean; server?: ManagedServerItem; error?: string }>('/api/servers', { method: 'POST', body: JSON.stringify(payload) })
 
+export const testManagedServer = (payload: {
+  name: string
+  host: string
+  port: number
+  username: string
+  secret: string
+  auth_type?: string
+}) =>
+  apiJson<{
+    ok: boolean
+    status: string
+    spoken_summary: string
+    detailed_report: string
+    error?: string
+  }>('/api/servers/test', { method: 'POST', body: JSON.stringify(payload) })
+
 export const deleteManagedServer = (id: number) =>
   apiJson<{ ok: boolean }>(`/api/servers/${id}`, { method: 'DELETE' })
 
@@ -395,6 +414,8 @@ export type MediaState = {
   title: string
   artist: string
   album?: string
+  thumb?: string
+  up_next?: { artist?: string; title?: string } | null
   volume_pct: number
 }
 
@@ -409,7 +430,9 @@ export type VoiceRoutineItem = {
   title: string
   trigger_type: string
   trigger_json: string
+  trigger?: Record<string, unknown>
   action_text: string
+  steps?: { kind: string; text?: string; label?: string }[]
   enabled: number | boolean
   last_fired_key?: string
 }
@@ -450,8 +473,54 @@ export const createRoutine = (text: string) =>
 export const toggleRoutine = (id: number) =>
   apiJson<{ ok: boolean; routines?: VoiceRoutineItem[] }>(`/api/routines/${id}/toggle`, { method: 'POST' })
 
+export const runRoutine = (id: number) =>
+  apiJson<{ ok: boolean; speech?: string; routines?: VoiceRoutineItem[] }>(`/api/routines/${id}/run`, { method: 'POST', body: '{}' })
+
 export const deleteRoutine = (id: number) =>
   apiJson<{ ok: boolean; routines?: VoiceRoutineItem[] }>(`/api/routines/${id}`, { method: 'DELETE' })
+
+export type HaInspectionResult = {
+  ok: boolean
+  checked_at?: string
+  total_entities?: number
+  issues_total: number
+  spoken_summary: string
+  detailed_report?: string
+  broken_refs: { source_kind: string; source_title: string; entity_id: string; reason: string }[]
+  offline_entities: { entity_id: string; name: string; state: string; domain: string }[]
+  ignored_offline: { entity_id: string; name: string; state: string; domain: string }[]
+  ignore_patterns?: string[]
+  low_battery: { entity_id: string; name: string; level: number | null; state?: string }[]
+  trace_errors: { item_id: string; error: string; state: string }[]
+}
+
+export type HaClimateResult = {
+  ok: boolean
+  hours?: number
+  speech: string
+  sensors?: { entity_id: string; name: string; device_class: string; unit: string; current: number; min: number; max: number; avg: number; trend_6h: number }[]
+  suggestion?: { rule_text: string; pitch: string } | null
+}
+
+export type AbsenceDigestResult = {
+  ok: boolean
+  hours?: number
+  episode_count?: number
+  summary?: string
+  speech: string
+}
+
+export const getHaInspection = () =>
+  apiJson<HaInspectionResult>('/api/ha/inspect', { method: 'GET', cache: 'no-store' })
+
+export const updateHaIgnore = (payload: { pattern?: string; action?: 'add' | 'remove'; patterns?: string[] }) =>
+  apiJson<{ ok: boolean; patterns: string[] }>('/api/ha/ignore', { method: 'POST', body: JSON.stringify(payload) })
+
+export const getHaClimate = (hours = 48) =>
+  apiJson<HaClimateResult>(`/api/ha/climate?hours=${hours}`, { method: 'GET', cache: 'no-store' })
+
+export const getVisionAbsenceDigest = (hours = 12) =>
+  apiJson<AbsenceDigestResult>(`/api/vision/absence_digest?hours=${hours}`, { method: 'GET', cache: 'no-store' })
 
 export type VoiceProfileItem = {
   id: number
@@ -526,3 +595,94 @@ export const setAdaptiveWake = (payload: { enabled?: boolean; base_cutoff?: numb
     method: 'POST',
     body: JSON.stringify(payload),
   })
+
+export type VisionEventRecord = {
+  id: string
+  label: string
+  label_ru: string
+  face: string
+  zones: string[]
+  start_time: number
+  end_time?: number | null
+}
+
+export type VisionStatus = {
+  online: boolean
+  camera: string
+  available_cameras?: string[]
+  frigate_url?: string
+  go2rtc_url?: string
+  go2rtc_online?: boolean
+  go2rtc_streams?: string[]
+  mqtt_connected: boolean
+  camera_fps: number | null
+  inference_ms: number | null
+  counts: Record<string, number>
+  active_faces: string[]
+  active_labels: string[]
+  recent_events: VisionEventRecord[]
+  cloud_vision_enabled: boolean
+}
+
+export const getVisionStatus = (camera = '') =>
+  apiJson<VisionStatus>(`/api/vision/status${camera ? `?camera=${encodeURIComponent(camera)}` : ''}`, {
+    method: 'GET',
+    cache: 'no-store',
+  })
+
+export type ArtistAliasItem = {
+  id: number
+  alias_text: string
+  canonical_artist: string
+  created_at?: string
+}
+
+export type BackupItem = {
+  filename: string
+  size_bytes: number
+  mtime: number
+}
+
+export type FrigateWatchItem = {
+  id: number
+  label: string
+  camera: string
+  message: string
+  expires_at: number
+  created_at?: string
+}
+
+export const addArtistAlias = (alias_text: string, canonical_artist: string) =>
+  apiJson<{ ok: boolean; alias?: ArtistAliasItem; aliases?: ArtistAliasItem[]; error?: string }>('/api/ui/artist_aliases', {
+    method: 'POST',
+    body: JSON.stringify({ alias_text, canonical_artist }),
+  })
+
+export const deleteArtistAlias = (id: number) =>
+  apiJson<{ ok: boolean; aliases?: ArtistAliasItem[] }>(`/api/ui/artist_aliases/${id}`, {
+    method: 'DELETE',
+  })
+
+export const createDbBackup = () =>
+  apiJson<{ ok: boolean; backup?: BackupItem; backups?: BackupItem[] }>('/api/ui/backups/create', {
+    method: 'POST',
+  })
+
+export const deleteFrigateWatch = (id: number) =>
+  apiJson<{ ok: boolean; watches?: FrigateWatchItem[] }>(`/api/vision/watches/${id}`, {
+    method: 'DELETE',
+  })
+
+export const inspectVision = (payload: {
+  action: 'analyze_frame' | 'local_status' | 'send_telegram' | 'search_events' | 'set_privacy'
+  question?: string
+  camera?: string
+  enabled?: boolean
+}) =>
+  apiJson<{ ok: boolean; speech?: string; blocked?: boolean; cloud_vision_enabled?: boolean; matches?: string[] }>(
+    '/api/vision/inspect',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  )

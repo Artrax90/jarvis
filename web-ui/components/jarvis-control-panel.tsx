@@ -6,6 +6,7 @@ import {
   AlarmClock,
   BarChart3,
   Brain,
+  Camera,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -54,11 +55,14 @@ import {
   Zap,
 } from 'lucide-react'
 import {
+  addArtistAlias,
   addMemory,
   addPronunciation,
   checkManagedServer,
   controlMedia,
   createAlarm,
+  createDbBackup,
+  deleteArtistAlias,
   createRoutine,
   createSkill,
   deleteAlarm,
@@ -77,15 +81,22 @@ import {
   getAnalytics,
   getAuthStatus,
   getFlashInfo,
+  getHaClimate,
+  getHaInspection,
   getManagedServers,
   getSettings,
   getUiState,
+  getVisionAbsenceDigest,
+  getVisionStatus,
+  inspectVision,
   intercomAudio,
   intercomSpeak,
   loginPin,
   mockUiState,
+  runRoutine,
   saveCalendarIcs,
   saveManagedServer,
+  testManagedServer,
   saveSettings,
   sendTelegramTest,
   setAdaptiveWake,
@@ -99,13 +110,17 @@ import {
   toggleAlarm,
   toggleRoutine,
   toggleSkill,
+  updateHaIgnore,
   upsertProfile,
   type AnalyticsPayload,
   type FlashInfo,
+  type HaClimateResult,
+  type HaInspectionResult,
   type HaSyncResult,
   type JarvisSettings,
   type JarvisUiState,
   type ManagedServerItem,
+  type VisionStatus,
 } from '@/lib/jarvis-api'
 
 type Language = 'EN' | 'RU'
@@ -374,6 +389,10 @@ export default function JarvisControlPanel() {
   const [showAddPron, setShowAddPron] = useState(false)
   const [pronWord, setPronWord] = useState('')
   const [pronVal, setPronVal] = useState('')
+  const [aliasInput, setAliasInput] = useState('')
+  const [aliasCanon, setAliasCanon] = useState('')
+  const [showAddAlias, setShowAddAlias] = useState(false)
+  const [backupBusy, setBackupBusy] = useState(false)
   const [showAddAlarm, setShowAddAlarm] = useState(false)
   const [alarmTime, setAlarmTime] = useState('07:30')
   const [alarmLabel, setAlarmLabel] = useState('Подъём')
@@ -396,6 +415,10 @@ export default function JarvisControlPanel() {
   const [step, setStep] = useState(0)
   const [wizard, setWizard] = useState(true)
   const [haStatusMsg, setHaStatusMsg] = useState('')
+  const [haInspectRes, setHaInspectRes] = useState<HaInspectionResult | null>(null)
+  const [haInspectBusy, setHaInspectBusy] = useState(false)
+  const [haClimateRes, setHaClimateRes] = useState<HaClimateResult | null>(null)
+  const [haClimateBusy, setHaClimateBusy] = useState(false)
   const [llmStatusMsg, setLlmStatusMsg] = useState('')
   const [proxyStatusMsg, setProxyStatusMsg] = useState('')
   const [testingLlm, setTestingLlm] = useState(false)
@@ -412,9 +435,20 @@ export default function JarvisControlPanel() {
   const [srvSecret, setSrvSecret] = useState('')
   const [checkingSrvId, setCheckingSrvId] = useState<number | null>(null)
   const [srvReport, setSrvReport] = useState('')
+  const [visionStatus, setVisionStatus] = useState<VisionStatus | null>(null)
+  const [visionSnapTs, setVisionSnapTs] = useState<number>(() => Date.now())
+  const [visionQuestion, setVisionQuestion] = useState('')
+  const [visionReply, setVisionReply] = useState('')
+  const [visionBusy, setVisionBusy] = useState(false)
+  const [visionAutoRefresh, setVisionAutoRefresh] = useState(true)
+  const [visionStreamMode, setVisionStreamMode] = useState<'live' | 'snapshot'>('live')
   const [volDraft, setVolDraft] = useState<number | null>(null)
   const volHoldUntilRef = useRef<number>(0)
   const volDebounceRef = useRef<number | null>(null)
+  const lastCommittedVolRef = useRef<number | null>(null)
+  const mediaHoldUntilRef = useRef<number>(0)
+  const [mediaBusy, setMediaBusy] = useState(false)
+  const [eventsQuery, setEventsQuery] = useState('')
 
   // Hardware Flasher state (Web Serial + esptool-js)
   const [board, setBoard] = useState('ESP32-S3-N16R8')
@@ -439,7 +473,13 @@ export default function JarvisControlPanel() {
 
   const applyServerState = useCallback((st: JarvisUiState) => {
     setState((prev) => {
-      if (Date.now() < volHoldUntilRef.current && prev.media?.volume_pct != null && st.media) {
+      const nowMs = Date.now()
+      const holdMedia = nowMs < mediaHoldUntilRef.current
+      const holdVol = nowMs < volHoldUntilRef.current
+      if (holdMedia && prev.media) {
+        return { ...st, media: prev.media }
+      }
+      if (holdVol && prev.media?.volume_pct != null && st.media) {
         return { ...st, media: { ...st.media, volume_pct: prev.media.volume_pct } }
       }
       return st
@@ -506,6 +546,28 @@ export default function JarvisControlPanel() {
     }, 4000)
     return () => window.clearInterval(id)
   }, [view, loadAnalytics])
+
+  const loadVisionStatus = useCallback(async () => {
+    try {
+      const cam = String(settings.frigate_camera || '').trim()
+      const data = await getVisionStatus(cam)
+      setVisionStatus(data)
+    } catch {
+      // Ignore if Frigate is unreachable
+    }
+  }, [settings.frigate_camera])
+
+  useEffect(() => {
+    if (view !== 'settings' || step !== 6) return
+    void loadVisionStatus()
+    if (visionStreamMode === 'snapshot') setVisionSnapTs(Date.now())
+    if (!visionAutoRefresh) return
+    const id = window.setInterval(() => {
+      if (visionStreamMode === 'snapshot') setVisionSnapTs(Date.now())
+      void loadVisionStatus()
+    }, visionStreamMode === 'live' ? 4000 : 3000)
+    return () => window.clearInterval(id)
+  }, [view, step, visionAutoRefresh, visionStreamMode, loadVisionStatus])
 
   const handlePinUnlock = async () => {
     setPinError('')
@@ -621,7 +683,11 @@ export default function JarvisControlPanel() {
       volDebounceRef.current = null
     }
     const clamped = Math.max(0, Math.min(100, Math.round(pct)))
-    const holdUntil = Date.now() + 4000
+    const holdUntil = Date.now() + 5000
+    if (lastCommittedVolRef.current === clamped && Date.now() < volHoldUntilRef.current - 500) {
+      return
+    }
+    lastCommittedVolRef.current = clamped
     volHoldUntilRef.current = holdUntil
     setVolDraft(clamped)
     void controlMedia('volume', clamped)
@@ -641,7 +707,7 @@ export default function JarvisControlPanel() {
           if (volHoldUntilRef.current === holdUntil) {
             setVolDraft(null)
           }
-        }, 4050)
+        }, 5050)
       })
   }, [lang, notify])
 
@@ -649,6 +715,20 @@ export default function JarvisControlPanel() {
     if (action === 'volume' && volume_pct !== undefined) {
       commitVolume(volume_pct)
       return
+    }
+    if (mediaBusy) return
+    setMediaBusy(true)
+    mediaHoldUntilRef.current = Date.now() + 4500
+    if (action === 'play_pause') {
+      setState((prev) =>
+        prev.media
+          ? { ...prev, media: { ...prev.media, state: prev.media.state === 'playing' ? 'paused' : 'playing' } }
+          : prev,
+      )
+    } else if (action === 'stop') {
+      setState((prev) =>
+        prev.media ? { ...prev, media: { ...prev.media, state: 'idle', title: '', artist: '' } } : prev,
+      )
     }
     try {
       const res = await controlMedia(action, volume_pct)
@@ -661,6 +741,8 @@ export default function JarvisControlPanel() {
       }
     } catch {
       notify(lang === 'RU' ? 'Ошибка управления плеером' : 'Media control failed')
+    } finally {
+      setMediaBusy(false)
     }
   }
 
@@ -782,6 +864,35 @@ export default function JarvisControlPanel() {
     setShowAddPron(false)
     notify(lang === 'RU' ? 'Произношение добавлено' : 'Pronunciation saved')
     await loadAll(true)
+  }
+
+  const handleAddAlias = async () => {
+    if (!aliasInput.trim() || !aliasCanon.trim()) return
+    const res = await addArtistAlias(aliasInput.trim(), aliasCanon.trim())
+    if (!res.ok) {
+      notify(res.error || 'Ошибка добавления алиаса')
+      return
+    }
+    setAliasInput('')
+    setAliasCanon('')
+    setShowAddAlias(false)
+    notify(lang === 'RU' ? 'Алиас исполнителя сохранён' : 'Artist alias saved')
+    await loadAll(true)
+  }
+
+  const handleCreateBackup = async () => {
+    setBackupBusy(true)
+    try {
+      const res = await createDbBackup()
+      if (res.ok && res.backup) {
+        notify(lang === 'RU' ? `Бэкап создан: ${res.backup.filename}` : `Backup created: ${res.backup.filename}`)
+        await loadAll(true)
+      } else {
+        notify(lang === 'RU' ? 'Не удалось создать бэкап' : 'Backup failed')
+      }
+    } finally {
+      setBackupBusy(false)
+    }
   }
 
   const handleCreateAlarm = async () => {
@@ -1475,6 +1586,64 @@ export default function JarvisControlPanel() {
                   <button className="add-row" onClick={() => setShowAddPron(!showAddPron)}>
                     <Plus size={14} /> {showAddPron ? t.cancel : lang === 'RU' ? 'Добавить произношение' : 'Add pronunciation'}
                   </button>
+
+                  <div style={{ borderTop: '1px solid rgba(0,0,0,0.06)', marginTop: 14, paddingTop: 12 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                      <strong style={{ fontSize: 13 }}>{lang === 'RU' ? 'Алиасы исполнителей (STT)' : 'Artist STT aliases'}</strong>
+                      <span className="count-pill">{(state.artist_aliases || []).length}</span>
+                    </div>
+                    {showAddAlias && (
+                      <div className="memory-form" style={{ marginBottom: 8 }}>
+                        <input
+                          placeholder={lang === 'RU' ? 'Как слышит (алленфил)' : 'Heard alias'}
+                          value={aliasInput}
+                          onChange={(e) => setAliasInput(e.target.value)}
+                        />
+                        <input
+                          placeholder={lang === 'RU' ? 'Артист (Aly & Fila)' : 'Canonical artist'}
+                          value={aliasCanon}
+                          onChange={(e) => setAliasCanon(e.target.value)}
+                          onKeyDown={(e) => e.key === 'Enter' && void handleAddAlias()}
+                        />
+                        <button type="button" onClick={() => void handleAddAlias()} aria-label={t.add}>
+                          <Check size={15} />
+                        </button>
+                      </div>
+                    )}
+                    <div className="fact-list" style={{ maxHeight: 170, overflowY: 'auto' }}>
+                      {(state.artist_aliases || []).map((al) => (
+                        <div className="pronunciation-row" key={al.id}>
+                          <div>
+                            <strong>{al.alias_text}</strong>
+                            <span>→ {al.canonical_artist}</span>
+                          </div>
+                          <button
+                            className="remove-skill"
+                            aria-label={`Удалить ${al.alias_text}`}
+                            onClick={() => void deleteArtistAlias(al.id).then(() => loadAll(true))}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+                      <button className="add-row" style={{ marginTop: 0 }} onClick={() => setShowAddAlias(!showAddAlias)}>
+                        <Plus size={14} /> {showAddAlias ? t.cancel : lang === 'RU' ? 'Добавить алиас' : 'Add alias'}
+                      </button>
+                      <button
+                        className="add-row"
+                        style={{ marginTop: 0 }}
+                        disabled={backupBusy}
+                        onClick={() => void handleCreateBackup()}
+                      >
+                        <Check size={14} />{' '}
+                        {backupBusy
+                          ? (lang === 'RU' ? 'Бэкап…' : 'Backing up…')
+                          : (lang === 'RU' ? `Бэкап БД (${(state.backups || []).length})` : `Backup DB (${(state.backups || []).length})`)}
+                      </button>
+                    </div>
+                  </div>
                 </Panel>
 
                 <Panel
@@ -1630,7 +1799,7 @@ export default function JarvisControlPanel() {
                   {turns.length === 0 ? (
                     <p style={{ color: '#86868b', fontSize: 13.5 }}>{lang === 'RU' ? 'История диалогов за сутки пуста' : 'No recent turns'}</p>
                   ) : (
-                    <div className="fact-list" style={{ maxHeight: showAllTurns ? 260 : 170 }}>
+                    <div className="fact-list" style={{ maxHeight: showAllTurns ? 480 : 170 }}>
                       {turns.map((turn, idx) => {
                         const isAi = turn.role !== 'user'
                         return (
@@ -1727,21 +1896,28 @@ export default function JarvisControlPanel() {
                         <div style={{ color: '#86868b', fontSize: 13.5 }}>
                           {media?.artist || (lang === 'RU' ? 'Скажите «Джарвис, включи музыку»' : 'Say "Jarvis, play music"')}
                         </div>
+                        {media?.up_next && (
+                          <div style={{ color: '#86868b', fontSize: 12, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {lang === 'RU' ? 'Далее: ' : 'Up next: '}
+                            {media.up_next.artist ? `${media.up_next.artist} — ` : ''}
+                            {media.up_next.title}
+                          </div>
+                        )}
                       </div>
                       <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                        <button className="mode-chip" title="Play / Pause" onClick={() => void handleMediaAction('play_pause')}>
+                        <button className="mode-chip" disabled={mediaBusy} title="Play / Pause" onClick={() => void handleMediaAction('play_pause')}>
                           {media?.state === 'playing' ? <Pause size={14} /> : <Play size={14} />}
                         </button>
-                        <button className="mode-chip" title="Stop" onClick={() => void handleMediaAction('stop')}>
+                        <button className="mode-chip" disabled={mediaBusy} title="Stop" onClick={() => void handleMediaAction('stop')}>
                           <Square size={14} />
                         </button>
-                        <button className="mode-chip" title="Next" onClick={() => void handleMediaAction('next')}>
+                        <button className="mode-chip" disabled={mediaBusy} title="Next" onClick={() => void handleMediaAction('next')}>
                           <SkipForward size={14} />
                         </button>
-                        <button className="mode-chip" title="Like" onClick={() => void handleMediaAction('like')}>
+                        <button className="mode-chip" disabled={mediaBusy} title="Like" onClick={() => void handleMediaAction('like')}>
                           <Heart size={14} />
                         </button>
-                        <button className="mode-chip" title="Dislike" onClick={() => void handleMediaAction('dislike')}>
+                        <button className="mode-chip" disabled={mediaBusy} title="Dislike" onClick={() => void handleMediaAction('dislike')}>
                           <ThumbsDown size={14} />
                         </button>
                       </div>
@@ -1858,8 +2034,8 @@ export default function JarvisControlPanel() {
                       aria-label={lang === 'RU' ? 'Правило рутины' : 'Routine rule'}
                       placeholder={
                         lang === 'RU'
-                          ? 'Например: Каждый будний день в 08:30 расскажи погоду…'
-                          : 'e.g. Every weekday at 08:30 tell weather…'
+                          ? 'Сделай сцену "Пора спать": выкл свет, ночник 15% или Когда говорю...'
+                          : 'e.g. Create scene Bedtime: lights off, speaker 20%...'
                       }
                       value={routineText}
                       onChange={(e) => setRoutineText(e.target.value)}
@@ -1873,7 +2049,7 @@ export default function JarvisControlPanel() {
                   {routines.length === 0 ? (
                     <p style={{ color: '#86868b', fontSize: 13.5, margin: 0 }}>
                       {lang === 'RU'
-                        ? 'Рутин пока нет. Задайте расписание или правило «когда выключаю ТВ после 22:00…»'
+                        ? 'Рутин пока нет. Задайте сцену, расписание, триггер «когда говорю...» или правьте их голосом.'
                         : 'No voice routines yet.'}
                     </p>
                   ) : (
@@ -1883,9 +2059,28 @@ export default function JarvisControlPanel() {
                           <Zap size={16} />
                         </span>
                         <div>
-                          <strong>{rt.title}</strong>
+                          <strong>
+                            {rt.title}{' '}
+                            <span style={{ fontSize: 11, fontWeight: 500, color: '#86868b', marginLeft: 4 }}>
+                              {rt.trigger_type === 'phrase' ? 'сцена' : rt.trigger_type === 'cron' ? 'расписание' : 'триггер'}
+                              {rt.steps && rt.steps.length > 1 ? ` · ${rt.steps.length} ш.` : ''}
+                            </span>
+                          </strong>
                           <small>{rt.action_text}</small>
                         </div>
+                        <button
+                          type="button"
+                          className="outline-button"
+                          style={{ padding: '4px 8px', fontSize: 12 }}
+                          title={lang === 'RU' ? 'Выполнить сейчас' : 'Run now'}
+                          onClick={() =>
+                            void runRoutine(rt.id).then((res) => {
+                              notify(res.speech || (lang === 'RU' ? 'Сценарий выполнен' : 'Executed'))
+                            })
+                          }
+                        >
+                          <Play size={12} />
+                        </button>
                         <Toggle
                           checked={Boolean(rt.enabled)}
                           label={`Toggle ${rt.title}`}
@@ -1960,23 +2155,73 @@ export default function JarvisControlPanel() {
                         background: 'rgba(0, 113, 227, 0.06)',
                         fontSize: 13.5,
                         color: '#1d1d1f',
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
                       }}
                     >
-                      {analytics?.last_sample?.ready ? (
-                        <>
-                          <strong>{lang === 'RU' ? 'Последняя фраза готова:' : 'Latest phrase ready:'}</strong>{' '}
-                          {analytics.last_sample.duration_sec}s
-                          {analytics.last_sample.rms_dbfs !== null ? ` · ${analytics.last_sample.rms_dbfs} dBFS` : ''}
-                          {analytics.last_sample.matched_speaker
-                            ? ` · ${analytics.last_sample.matched_speaker} (${Math.round((analytics.last_sample.matched_score ?? 0) * 100)}%)`
-                            : ''}
-                        </>
-                      ) : (
-                        <span style={{ color: '#6e6e73' }}>
+                      <div>
+                        {analytics?.last_sample?.ready ? (
+                          <>
+                            <strong>{lang === 'RU' ? 'Последняя фраза готова:' : 'Latest phrase ready:'}</strong>{' '}
+                            {analytics.last_sample.duration_sec}s
+                            {analytics.last_sample.rms_dbfs !== null ? ` · ${analytics.last_sample.rms_dbfs} dBFS` : ''}
+                            {analytics.last_sample.matched_speaker
+                              ? ` · ${analytics.last_sample.matched_speaker} (${Math.round((analytics.last_sample.matched_score ?? 0) * 100)}%)`
+                              : ''}
+                          </>
+                        ) : (
+                          <span style={{ color: '#6e6e73' }}>
+                            {lang === 'RU'
+                              ? 'Скажите любую фразу колонке (≥ 0.5 сек), чтобы захватить образец голоса.'
+                              : 'Speak any phrase (≥ 0.5s) to capture a voice sample.'}
+                          </span>
+                        )}
+                      </div>
+                      {analytics?.last_sample?.ready && (analytics?.voice_profiles ?? []).length > 0 && (
+                        <button
+                          type="button"
+                          disabled={enrollBusy}
+                          style={{
+                            border: '1px solid rgba(0,113,227,0.35)',
+                            background: '#fff',
+                            color: '#0071e3',
+                            borderRadius: 8,
+                            padding: '4px 10px',
+                            fontSize: 12.5,
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                          }}
+                          onClick={async () => {
+                            const list = analytics?.voice_profiles ?? []
+                            const ownerProf = list.find((p) => p.role === 'owner') || list[0]
+                            if (!ownerProf) return
+                            setEnrollBusy(true)
+                            try {
+                              const res = await enrollVoiceProfile(ownerProf.name, ownerProf.role)
+                              if (res.ok) {
+                                setAnalytics(res)
+                                notify(
+                                  lang === 'RU'
+                                    ? `Образец добавлен в профиль «${ownerProf.name}»`
+                                    : `Sample added to ${ownerProf.name}`,
+                                )
+                              } else {
+                                notify(res.error || 'Enroll failed')
+                              }
+                            } catch (err) {
+                              notify(err instanceof Error ? err.message : 'Ошибка')
+                            } finally {
+                              setEnrollBusy(false)
+                            }
+                          }}
+                        >
                           {lang === 'RU'
-                            ? 'Скажите любую фразу колонке (≥ 0.5 сек), чтобы захватить образец голоса.'
-                            : 'Speak any phrase (≥ 0.5s) to capture a voice sample.'}
-                        </span>
+                            ? `Это я (${((analytics.voice_profiles ?? []).find((p) => p.role === 'owner') || (analytics.voice_profiles ?? [])[0])?.name})`
+                            : 'This is me'}
+                        </button>
                       )}
                     </div>
 
@@ -2102,13 +2347,13 @@ export default function JarvisControlPanel() {
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                       <span style={{ fontSize: 13.5, width: 145, color: '#6e6e73' }}>
                         {lang === 'RU' ? 'В тишине:' : 'Quiet baseline:'}{' '}
-                        <b>{analytics?.adaptive_wake?.base_cutoff ?? 78}%</b>
+                        <b>{analytics?.adaptive_wake?.base_cutoff ?? 92}%</b>
                       </span>
                       <input
                         type="range"
                         min={55}
-                        max={92}
-                        value={analytics?.adaptive_wake?.base_cutoff ?? 78}
+                        max={98}
+                        value={analytics?.adaptive_wake?.base_cutoff ?? 92}
                         onChange={(e) => {
                           const v = Number(e.target.value)
                           setAnalytics((prev) =>
@@ -2127,13 +2372,13 @@ export default function JarvisControlPanel() {
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                       <span style={{ fontSize: 13.5, width: 145, color: '#6e6e73' }}>
                         {lang === 'RU' ? 'При музыке:' : 'During music:'}{' '}
-                        <b>{analytics?.adaptive_wake?.music_cutoff ?? 68}%</b>
+                        <b>{analytics?.adaptive_wake?.music_cutoff ?? 86}%</b>
                       </span>
                       <input
                         type="range"
-                        min={50}
-                        max={88}
-                        value={analytics?.adaptive_wake?.music_cutoff ?? 68}
+                        min={55}
+                        max={95}
+                        value={analytics?.adaptive_wake?.music_cutoff ?? 86}
                         onChange={(e) => {
                           const v = Number(e.target.value)
                           setAnalytics((prev) =>
@@ -2209,15 +2454,41 @@ export default function JarvisControlPanel() {
                 <Panel
                   title={lang === 'RU' ? 'Живая лента диалогов и задержек' : 'Live Voice Feed & Latency'}
                   icon={Activity}
-                  action={<span style={{ fontSize: 12.5, color: '#86868b' }}>live · 4s</span>}
+                  action={<span style={{ fontSize: 12.5, color: '#86868b' }}>{(analytics?.events ?? []).length} · live · 4s</span>}
                 >
                   {(analytics?.events ?? []).length === 0 ? (
                     <p style={{ color: '#86868b', fontSize: 13.5, margin: 0 }}>
                       {lang === 'RU' ? 'Пока нет зафиксированных голосовых запросов.' : 'No voice events recorded yet.'}
                     </p>
                   ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 340, overflowY: 'auto' }}>
-                      {(analytics?.events ?? []).slice(0, 25).map((ev) => (
+                    <>
+                      <div style={{ marginBottom: 8 }}>
+                        <input
+                          type="text"
+                          placeholder={lang === 'RU' ? 'Фильтр по тексту или имени...' : 'Filter by transcript or speaker...'}
+                          value={eventsQuery}
+                          onChange={(e) => setEventsQuery(e.target.value)}
+                          style={{
+                            width: '100%',
+                            padding: '7px 10px',
+                            borderRadius: 9,
+                            border: '1px solid rgba(0,0,0,0.1)',
+                            fontSize: 13,
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 540, overflowY: 'auto' }}>
+                        {(analytics?.events ?? [])
+                          .filter((ev) => {
+                            const q = eventsQuery.trim().toLowerCase()
+                            if (!q) return true
+                            return (
+                              ev.transcript.toLowerCase().includes(q) ||
+                              (ev.speaker_name || '').toLowerCase().includes(q) ||
+                              ev.route.toLowerCase().includes(q)
+                            )
+                          })
+                          .map((ev) => (
                         <div
                           key={ev.id}
                           style={{
@@ -2249,7 +2520,8 @@ export default function JarvisControlPanel() {
                           </div>
                         </div>
                       ))}
-                    </div>
+                      </div>
+                    </>
                   )}
                 </Panel>
               </div>
@@ -2334,6 +2606,7 @@ export default function JarvisControlPanel() {
                       ['voice', Mic2, t.voice],
                       ['flash', Radio, t.flash],
                       ['servers', HardDrive, lang === 'RU' ? 'Серверы (SSH)' : 'SSH Servers'],
+                      ['vision', Camera, lang === 'RU' ? 'Камера и зрение' : 'Camera & Vision'],
                     ] as const
                   ).map(([id, Icon, label], i) => (
                     <button key={id} className={step === i ? 'selected' : ''} onClick={() => setStep(i)}>
@@ -2454,6 +2727,100 @@ export default function JarvisControlPanel() {
                           </label>
                         ))}
                       </div>
+                      <div className="settings-fields" style={{ marginTop: 12 }}>
+                        <Field
+                          label={lang === 'RU' ? 'Белый список оффлайн-устройств (через запятую)' : 'Offline ignore whitelist (comma-separated)'}
+                          placeholder="wled, update., _favorite_current_song"
+                          value={String(settings.ha_offline_ignore || '')}
+                          onChange={(v) => updateSetting('ha_offline_ignore', v)}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                        <button
+                          type="button"
+                          className="outline-button"
+                          disabled={haInspectBusy}
+                          onClick={() => {
+                            setHaInspectBusy(true)
+                            void getHaInspection()
+                              .then((res) => setHaInspectRes(res))
+                              .finally(() => setHaInspectBusy(false))
+                          }}
+                        >
+                          {haInspectBusy ? <LoaderCircle size={13} className="spin" /> : <Shield size={13} />}
+                          {lang === 'RU' ? 'Техосмотр HA' : 'HA Tech Inspection'}
+                        </button>
+                        <button
+                          type="button"
+                          className="outline-button"
+                          disabled={haClimateBusy}
+                          onClick={() => {
+                            setHaClimateBusy(true)
+                            void getHaClimate(48)
+                              .then((res) => setHaClimateRes(res))
+                              .finally(() => setHaClimateBusy(false))
+                          }}
+                        >
+                          {haClimateBusy ? <LoaderCircle size={13} className="spin" /> : <Gauge size={13} />}
+                          {lang === 'RU' ? 'Тренды климата (48ч)' : 'Climate Trends (48h)'}
+                        </button>
+                      </div>
+                      {haInspectRes && (
+                        <div style={{ marginTop: 12, padding: '10px 12px', borderRadius: 10, background: 'rgba(0,0,0,0.03)', fontSize: 13 }}>
+                          <div style={{ fontWeight: 600, marginBottom: 6 }}>{haInspectRes.spoken_summary}</div>
+                          {haInspectRes.broken_refs?.length > 0 && (
+                            <div style={{ marginBottom: 6, color: '#d70015' }}>
+                              {lang === 'RU' ? 'Битые ссылки:' : 'Broken refs:'}{' '}
+                              {haInspectRes.broken_refs.slice(0, 5).map((b) => `${b.source_title} -> ${b.entity_id}`).join('; ')}
+                            </div>
+                          )}
+                          {haInspectRes.offline_entities?.length > 0 && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <span style={{ color: '#86868b', fontSize: 12 }}>
+                                {lang === 'RU' ? 'Недоступные сущности:' : 'Offline entities:'}
+                              </span>
+                              {haInspectRes.offline_entities.slice(0, 6).map((oe) => (
+                                <div key={oe.entity_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                  <span>{oe.name} ({oe.entity_id})</span>
+                                  <button
+                                    type="button"
+                                    className="outline-button"
+                                    style={{ padding: '2px 8px', fontSize: 11.5 }}
+                                    onClick={() =>
+                                      void updateHaIgnore({ pattern: oe.entity_id, action: 'add' }).then((r) => {
+                                        updateSetting('ha_offline_ignore', (r.patterns || []).join(', '))
+                                        void getHaInspection().then(setHaInspectRes)
+                                      })
+                                    }
+                                  >
+                                    {lang === 'RU' ? 'Игнорировать' : 'Ignore'}
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {haClimateRes && (
+                        <div style={{ marginTop: 10, padding: '10px 12px', borderRadius: 10, background: 'rgba(10,132,255,0.06)', fontSize: 13 }}>
+                          <div>{haClimateRes.speech}</div>
+                          {haClimateRes.suggestion?.rule_text && (
+                            <button
+                              type="button"
+                              className="outline-button"
+                              style={{ marginTop: 8, padding: '4px 10px', fontSize: 12 }}
+                              onClick={() =>
+                                void createRoutine(haClimateRes.suggestion!.rule_text).then((r) => {
+                                  if (r.routines) setState((prev) => ({ ...prev, routines: r.routines }))
+                                  notify(r.speech || (lang === 'RU' ? 'Правило создано' : 'Rule created'))
+                                })
+                              }
+                            >
+                              <Plus size={12} /> {lang === 'RU' ? 'Создать предложенное правило' : 'Create suggested rule'}
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </Panel>
                   )}
 
@@ -2815,34 +3182,63 @@ export default function JarvisControlPanel() {
                             secret
                           />
                         </div>
-                        <button
-                          className="connect-button"
-                          onClick={() => {
-                            if (!srvHost.trim()) {
-                              notify(lang === 'RU' ? 'Укажите IP или хост' : 'Host is required')
-                              return
-                            }
-                            void saveManagedServer({
-                              name: srvName.trim() || srvHost.trim(),
-                              host: srvHost.trim(),
-                              port: Number(srvPort) || 22,
-                              username: srvUser.trim() || 'root',
-                              secret: srvSecret,
-                            }).then(async (res) => {
-                              if (res.ok) {
-                                setSrvName('')
-                                setSrvHost('')
-                                setSrvSecret('')
-                                notify(lang === 'RU' ? 'Сервер сохранён (пароль зашифрован)' : 'Server saved')
-                                await loadAll(true)
-                              } else {
-                                notify(res.error || 'Ошибка сохранения')
+                        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                          <button
+                            className="connect-button"
+                            onClick={() => {
+                              if (!srvHost.trim()) {
+                                notify(lang === 'RU' ? 'Укажите IP или хост' : 'Host is required')
+                                return
                               }
-                            })
-                          }}
-                        >
-                          <Plus size={14} /> {lang === 'RU' ? 'Сохранить сервер' : 'Save server'}
-                        </button>
+                              void saveManagedServer({
+                                name: srvName.trim() || srvHost.trim(),
+                                host: srvHost.trim(),
+                                port: Number(srvPort) || 22,
+                                username: srvUser.trim() || 'root',
+                                secret: srvSecret,
+                              }).then(async (res) => {
+                                if (res.ok) {
+                                  setSrvName('')
+                                  setSrvHost('')
+                                  setSrvSecret('')
+                                  notify(lang === 'RU' ? 'Сервер сохранён (пароль зашифрован)' : 'Server saved')
+                                  await loadAll(true)
+                                } else {
+                                  notify(res.error || 'Ошибка сохранения')
+                                }
+                              })
+                            }}
+                          >
+                            <Plus size={14} /> {lang === 'RU' ? 'Сохранить сервер' : 'Save server'}
+                          </button>
+                          <button
+                            className="outline-button"
+                            disabled={checkingSrvId === -1}
+                            onClick={() => {
+                              if (!srvHost.trim()) {
+                                notify(lang === 'RU' ? 'Укажите IP или хост' : 'Host is required')
+                                return
+                              }
+                              setCheckingSrvId(-1)
+                              void testManagedServer({
+                                name: srvName.trim() || srvHost.trim(),
+                                host: srvHost.trim(),
+                                port: Number(srvPort) || 22,
+                                username: srvUser.trim() || 'root',
+                                secret: srvSecret,
+                              })
+                                .then((r) => {
+                                  setSrvReport(r.detailed_report || r.spoken_summary || r.error || '')
+                                  notify(r.spoken_summary || r.error || (r.ok ? 'Подключение успешно' : 'Ошибка подключения'))
+                                })
+                                .catch(() => notify(lang === 'RU' ? 'Ошибка проверки подключения' : 'Connection test failed'))
+                                .finally(() => setCheckingSrvId(null))
+                            }}
+                          >
+                            {checkingSrvId === -1 ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
+                            {lang === 'RU' ? 'Проверить подключение' : 'Test connection'}
+                          </button>
+                        </div>
                       </Panel>
 
                       <Panel title={lang === 'RU' ? 'Сохранённые серверы' : 'Managed servers'} icon={Database}>
@@ -2901,6 +3297,360 @@ export default function JarvisControlPanel() {
                             {srvReport}
                           </pre>
                         )}
+                      </Panel>
+                    </>
+                  )}
+
+                  {step === 6 && (
+                    <>
+                      <Panel
+                        title={lang === 'RU' ? 'Камера и машинное зрение (Frigate)' : 'Camera & Vision (Frigate)'}
+                        icon={Camera}
+                        action={
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <button
+                              type="button"
+                              className={visionStreamMode === 'live' ? 'primary-button' : 'outline-button'}
+                              style={{ padding: '5px 10px', fontSize: 12 }}
+                              onClick={() => setVisionStreamMode('live')}
+                            >
+                              {lang === 'RU' ? 'Live (WebRTC)' : 'Live (WebRTC)'}
+                            </button>
+                            <button
+                              type="button"
+                              className={visionStreamMode === 'snapshot' ? 'primary-button' : 'outline-button'}
+                              style={{ padding: '5px 10px', fontSize: 12 }}
+                              onClick={() => {
+                                setVisionStreamMode('snapshot')
+                                setVisionSnapTs(Date.now())
+                              }}
+                            >
+                              {lang === 'RU' ? 'Снимки (3с)' : 'Snapshots'}
+                            </button>
+                            <button
+                              type="button"
+                              className="outline-button"
+                              onClick={() => {
+                                setVisionSnapTs(Date.now())
+                                void loadVisionStatus()
+                              }}
+                            >
+                              <RefreshCw size={13} />
+                              {lang === 'RU' ? 'Обновить' : 'Refresh'}
+                            </button>
+                            <a
+                              href={`${String(settings.go2rtc_url || visionStatus?.go2rtc_url || 'http://192.168.1.142:1984').trim().replace(/\/+$/, '')}/stream.html?src=${encodeURIComponent(String(settings.frigate_camera || visionStatus?.camera || 'avtech'))}&mode=webrtc,mse,mp4,mjpeg&background=false`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="outline-button"
+                              style={{ textDecoration: 'none' }}
+                            >
+                              {lang === 'RU' ? 'Поток' : 'Stream'}
+                            </a>
+                            <a
+                              href={String(settings.frigate_url || visionStatus?.frigate_url || 'http://192.168.1.142:5000')}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="outline-button"
+                              style={{ textDecoration: 'none' }}
+                            >
+                              {lang === 'RU' ? 'Открыть Frigate' : 'Open Frigate'}
+                            </a>
+                          </div>
+                        }
+                      >
+                        <p className="panel-lede">
+                          {lang === 'RU'
+                            ? 'Локальная детекция объектов и лиц работает на сервере 24/7, живой поток идёт локально через go2rtc (WebRTC/MSE). В облако уходит только один кадр по прямой команде (Вариант B).'
+                            : 'Local Frigate detection runs 24/7 on LAN with live go2rtc WebRTC/MSE preview. Single snapshots go to Gemini only on explicit demand.'}
+                        </p>
+
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+                          <span className="pill" style={{ background: visionStatus?.online ? 'rgba(52,199,89,0.14)' : 'rgba(255,59,48,0.14)' }}>
+                            {visionStatus?.online ? (lang === 'RU' ? 'Frigate: Онлайн' : 'Frigate: Online') : (lang === 'RU' ? 'Frigate: Нет связи' : 'Frigate: Offline')}
+                          </span>
+                          <span
+                            className="pill"
+                            style={{
+                              background: visionStatus?.go2rtc_online
+                                ? 'rgba(52,199,89,0.14)'
+                                : visionStatus?.go2rtc_online === false
+                                ? 'rgba(255,159,10,0.16)'
+                                : undefined,
+                            }}
+                          >
+                            {visionStatus?.go2rtc_online
+                              ? 'go2rtc: WebRTC Live'
+                              : visionStatus?.go2rtc_online === false
+                              ? (lang === 'RU' ? 'go2rtc: недоступен' : 'go2rtc: offline')
+                              : 'go2rtc: ...'}
+                          </span>
+                          <span className="pill">
+                            MQTT: {visionStatus?.mqtt_connected ? (lang === 'RU' ? 'подключён' : 'connected') : (lang === 'RU' ? 'ожидание' : 'pending')}
+                          </span>
+                          {visionStatus?.camera_fps != null && <span className="pill">FPS: {visionStatus.camera_fps}</span>}
+                          {visionStatus?.inference_ms != null && <span className="pill">OpenVINO: {visionStatus.inference_ms} мс</span>}
+                          {visionStatus?.active_faces && visionStatus.active_faces.length > 0 && (
+                            <span className="pill" style={{ background: 'rgba(10,132,255,0.15)' }}>
+                              {lang === 'RU' ? 'Лица:' : 'Faces:'} {visionStatus.active_faces.join(', ')}
+                            </span>
+                          )}
+                        </div>
+
+                        <div style={{ borderRadius: 12, overflow: 'hidden', background: '#111', border: '1px solid rgba(255,255,255,0.08)', marginBottom: 14 }}>
+                          {visionStreamMode === 'live' && visionStatus?.go2rtc_online !== false ? (
+                            <iframe
+                              key={`${String(settings.go2rtc_url || visionStatus?.go2rtc_url || 'http://192.168.1.142:1984').trim().replace(/\/+$/, '')}::${String(settings.frigate_camera || visionStatus?.camera || 'avtech')}`}
+                              src={`${String(settings.go2rtc_url || visionStatus?.go2rtc_url || 'http://192.168.1.142:1984').trim().replace(/\/+$/, '')}/stream.html?src=${encodeURIComponent(String(settings.frigate_camera || visionStatus?.camera || 'avtech'))}&mode=webrtc,mse,mp4,mjpeg&background=false`}
+                              title="go2rtc Live Camera"
+                              allow="autoplay; fullscreen"
+                              style={{ width: '100%', height: 340, border: 'none', display: 'block', background: '#111' }}
+                            />
+                          ) : (
+                            <img
+                              src={`/api/vision/snapshot.jpg?camera=${encodeURIComponent(String(settings.frigate_camera || visionStatus?.camera || 'avtech'))}&ts=${visionSnapTs}`}
+                              alt="Camera preview"
+                              style={{ width: '100%', maxHeight: 340, objectFit: 'contain', display: 'block' }}
+                            />
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'center', marginBottom: 14 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <Toggle
+                              label={lang === 'RU' ? 'Облачный взгляд по команде (Вариант B)' : 'On-demand cloud vision'}
+                              checked={Boolean(visionStatus ? visionStatus.cloud_vision_enabled : settings.camera_cloud_vision !== false)}
+                              onChange={() => {
+                                const cur = Boolean(visionStatus ? visionStatus.cloud_vision_enabled : settings.camera_cloud_vision !== false)
+                                const next = !cur
+                                updateSetting('camera_cloud_vision', next)
+                                void inspectVision({ action: 'set_privacy', enabled: next }).then((r) => {
+                                  if (r.speech) notify(r.speech)
+                                  void loadVisionStatus()
+                                })
+                              }}
+                            />
+                            <span style={{ fontSize: 13.5 }}>
+                              {Boolean(visionStatus ? visionStatus.cloud_vision_enabled : settings.camera_cloud_vision !== false)
+                                ? (lang === 'RU' ? 'Облачный взгляд разрешён по команде' : 'Cloud look enabled on demand')
+                                : (lang === 'RU' ? 'Глаза закрыты (облако заблокировано)' : 'Privacy lock (cloud blocked)')}
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <Toggle
+                              label={lang === 'RU' ? 'Автообновление кадра (3с)' : 'Auto-refresh preview'}
+                              checked={visionAutoRefresh}
+                              onChange={() => setVisionAutoRefresh(!visionAutoRefresh)}
+                            />
+                            <span style={{ fontSize: 13, color: '#86868b' }}>{lang === 'RU' ? 'Автокадр 3с' : 'Auto 3s'}</span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <Toggle
+                              label={lang === 'RU' ? 'Алерты о незнакомцах в Telegram' : 'Stranger Telegram alerts'}
+                              checked={Boolean(settings.camera_stranger_alerts)}
+                              onChange={() => {
+                                const next = !Boolean(settings.camera_stranger_alerts)
+                                updateSetting('camera_stranger_alerts', next)
+                                void saveSettings({ camera_stranger_alerts: next }).then(() => {
+                                  notify(
+                                    next
+                                      ? (lang === 'RU' ? 'Алерты о незнакомых лицах включены' : 'Stranger alerts enabled')
+                                      : (lang === 'RU' ? 'Алерты о незнакомых лицах выключены' : 'Stranger alerts disabled')
+                                  )
+                                })
+                              }}
+                            />
+                            <span style={{ fontSize: 13, color: '#86868b' }}>
+                              {lang === 'RU' ? 'Алерт в TG на незнакомцев' : 'Stranger TG alerts'}
+                            </span>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <Toggle
+                              label={lang === 'RU' ? 'Алерт о забытом свете, когда дома пусто' : 'Empty home light alert'}
+                              checked={settings.camera_empty_home_alert !== false}
+                              onChange={() => {
+                                const next = settings.camera_empty_home_alert === false
+                                updateSetting('camera_empty_home_alert', next)
+                                void saveSettings({ camera_empty_home_alert: next }).then(() => {
+                                  notify(
+                                    next
+                                      ? (lang === 'RU' ? 'Контроль забытого света включён' : 'Empty home alert enabled')
+                                      : (lang === 'RU' ? 'Контроль забытого света выключен' : 'Empty home alert disabled')
+                                  )
+                                })
+                              }}
+                            />
+                            <span style={{ fontSize: 13, color: '#86868b' }}>
+                              {lang === 'RU' ? 'Алерт о забытом свете' : 'Empty home alert'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+                          <input
+                            type="text"
+                            className="field-input"
+                            style={{ flex: '1 1 220px', padding: '8px 12px', borderRadius: 10, border: '1px solid rgba(0,0,0,0.12)' }}
+                            placeholder={lang === 'RU' ? 'Вопрос по кадру (напр. что лежит на столе?)…' : 'Ask about the frame…'}
+                            value={visionQuestion}
+                            onChange={(e) => setVisionQuestion(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="save-button"
+                            disabled={visionBusy}
+                            onClick={() => {
+                              setVisionBusy(true)
+                              const cam = String(settings.frigate_camera || 'avtech')
+                              void inspectVision({ action: 'analyze_frame', question: visionQuestion || 'Что сейчас видно на камере?', camera: cam })
+                                .then((r) => {
+                                  setVisionReply(r.speech || '')
+                                  setVisionSnapTs(Date.now())
+                                })
+                                .finally(() => setVisionBusy(false))
+                            }}
+                          >
+                            {visionBusy ? <LoaderCircle size={14} className="spin" /> : <Eye size={14} />}
+                            {lang === 'RU' ? 'Посмотреть сейчас' : 'Look now'}
+                          </button>
+                          <button
+                            type="button"
+                            className="outline-button"
+                            disabled={visionBusy}
+                            onClick={() => {
+                              setVisionBusy(true)
+                              const cam = String(settings.frigate_camera || 'avtech')
+                              void inspectVision({ action: 'local_status', camera: cam })
+                                .then((r) => setVisionReply(r.speech || ''))
+                                .finally(() => setVisionBusy(false))
+                            }}
+                          >
+                            {lang === 'RU' ? 'Локально (0 облака)' : 'Local status'}
+                          </button>
+                          <button
+                            type="button"
+                            className="outline-button"
+                            disabled={visionBusy}
+                            onClick={() => {
+                              setVisionBusy(true)
+                              void getVisionAbsenceDigest(12)
+                                .then((r) => setVisionReply(r.speech || ''))
+                                .finally(() => setVisionBusy(false))
+                            }}
+                          >
+                            {lang === 'RU' ? 'Дайджест (12ч)' : 'Digest (12h)'}
+                          </button>
+                          <button
+                            type="button"
+                            className="outline-button"
+                            disabled={visionBusy}
+                            onClick={() => {
+                              setVisionBusy(true)
+                              const cam = String(settings.frigate_camera || 'avtech')
+                              void inspectVision({ action: 'send_telegram', question: visionQuestion, camera: cam })
+                                .then((r) => {
+                                  if (r.speech) {
+                                    setVisionReply(r.speech)
+                                    notify(r.speech)
+                                  }
+                                })
+                                .finally(() => setVisionBusy(false))
+                            }}
+                          >
+                            <Send size={13} />
+                            {lang === 'RU' ? 'В Telegram' : 'To Telegram'}
+                          </button>
+                        </div>
+
+                        {visionReply && (
+                          <div style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(10,132,255,0.08)', fontSize: 13.5, marginBottom: 12 }}>
+                            {visionReply}
+                          </div>
+                        )}
+
+                        {visionStatus?.recent_events && visionStatus.recent_events.length > 0 && (
+                          <div className="reminder-list">
+                            {visionStatus.recent_events.slice(0, 5).map((ev) => (
+                              <div className="reminder-row" key={ev.id}>
+                                <span className="reminder-icon">
+                                  <Camera size={14} />
+                                </span>
+                                <div className="reminder-copy">
+                                  <strong>{ev.face ? `${ev.label_ru} (${ev.face})` : ev.label_ru}</strong>
+                                  <small>
+                                    {new Date(ev.start_time * 1000).toLocaleTimeString('ru-RU')}
+                                    {ev.zones?.length ? ` · зоны: ${ev.zones.join(', ')}` : ''}
+                                  </small>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </Panel>
+
+                      <Panel title={lang === 'RU' ? 'Подключение Frigate и камер' : 'Frigate & Camera Connection'} icon={Network}>
+                        <div className="settings-fields">
+                          <Field
+                            label="Frigate URL"
+                            placeholder="http://192.168.1.142:5000"
+                            value={String(settings.frigate_url || 'http://192.168.1.142:5000')}
+                            onChange={(v) => updateSetting('frigate_url', v)}
+                          />
+                          <Field
+                            label="go2rtc URL"
+                            placeholder="http://192.168.1.142:1984"
+                            value={String(settings.go2rtc_url || 'http://192.168.1.142:1984')}
+                            onChange={(v) => updateSetting('go2rtc_url', v)}
+                          />
+                          <Field
+                            label={lang === 'RU' ? 'MQTT брокер (хост)' : 'MQTT Host'}
+                            placeholder="192.168.1.142"
+                            value={String(settings.mqtt_host || '192.168.1.142')}
+                            onChange={(v) => updateSetting('mqtt_host', v)}
+                          />
+                          <Field
+                            label={lang === 'RU' ? 'MQTT порт' : 'MQTT Port'}
+                            type="number"
+                            placeholder="1883"
+                            value={String(settings.mqtt_port || 1883)}
+                            onChange={(v) => updateSetting('mqtt_port', Number(v) || 1883)}
+                          />
+                          <Field
+                            label={lang === 'RU' ? 'Камера по умолчанию' : 'Default camera'}
+                            placeholder="avtech"
+                            value={String(settings.frigate_camera || 'avtech')}
+                            onChange={(v) => updateSetting('frigate_camera', v)}
+                          />
+                        </div>
+                        {visionStatus?.available_cameras && visionStatus.available_cameras.length > 0 && (
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                            {visionStatus.available_cameras.map((camName) => (
+                              <button
+                                key={camName}
+                                type="button"
+                                className="outline-button"
+                                onClick={() => {
+                                  updateSetting('frigate_camera', camName)
+                                  setVisionSnapTs(Date.now())
+                                }}
+                              >
+                                {camName}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <div style={{ display: 'flex', gap: 10, marginTop: 14 }}>
+                          <button className="save-button" onClick={() => void handleSaveSettings()}>
+                            <Check size={14} /> {t.save}
+                          </button>
+                          <button
+                            type="button"
+                            className="outline-button"
+                            onClick={() => void loadVisionStatus().then(() => notify(lang === 'RU' ? 'Статус камеры обновлён' : 'Camera status refreshed'))}
+                          >
+                            <RefreshCw size={13} /> {t.test}
+                          </button>
+                        </div>
                       </Panel>
                     </>
                   )}
