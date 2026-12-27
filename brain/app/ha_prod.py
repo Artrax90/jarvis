@@ -83,7 +83,7 @@ _COLOR_RGB_MAP: dict[str, tuple[int, int, int]] = {
 
 # Area synonyms -> canonical HA area names on prod HA
 _AREA_SYNONYMS: dict[str, list[str]] = {
-    "Спальня": ["спальн"],
+    "Спальня": ["спальн", "комнат"],
     "Зал": ["зал"],
     "Гостиная": ["гостин"],
     "Кухня": ["кухн"],
@@ -468,12 +468,37 @@ class ProdHAClient:
         is_off = bool(re.search(r"\b(?:выключ\w*|отключ\w*|потуш\w*|погас\w*|гаси|туши|закро[йю]|выруб\w*)\b", low))
         is_toggle = bool(re.search(r"\bпереключ\w*\b", low))
 
-        # Brightness / Color adjustments (require light target or "яркость/цвет")
+        # Brightness / Color / Color-temp (warm/cold/neutral/kelvin) adjustments
         bri_m = re.search(r"\bяркость\b.*?\b(\d{1,3})\s*(?:%|процент\w*)?", low) or re.search(r"\bна\s+(\d{1,3})\s*(?:%|процент\w*)", low)
         wants_brighter = bool(re.search(r"\b(?:поярче|прибав\w*\s+яркость|увелич\w*\s+яркость)\b", low))
         wants_dimmer = bool(re.search(r"\b(?:потусклее|потемнее|убав\w*\s+яркость|уменьш\w*\s+яркость)\b", low))
         color_rgb = next((rgb for stem, rgb in _COLOR_RGB_MAP.items() if re.search(rf"\b{stem}[а-я]*\b", low)), None)
-        wants_light_adj = bool(bri_m or wants_brighter or wants_dimmer or (color_rgb and re.search(r"\b(?:свет|ламп|лент|подсветк|wled|влед|клавиатур|цвет)\b", low)))
+        kelvin_m = re.search(r"\b([1-6]\d{3})\s*(?:к|k|кельвин\w*)?\b", low)
+        wants_warm = bool(re.search(r"\b(?:тепл\w*|мягк\w*|уютн\w*|желтоват\w*)\b", low))
+        wants_cold = bool(re.search(r"\b(?:холодн\w*|ледян\w*|дневн\w*|бодрящ\w*)\b", low))
+        wants_neutral = bool(re.search(r"\b(?:нейтральн\w*|обычн\w*\s+(?:свет|цвет)|нормальн\w*\s+(?:свет|цвет)|стандартн\w*\s+(?:свет|цвет))\b", low))
+        target_kelvin: int | None = None
+        kelvin_label = ""
+        if kelvin_m and re.search(r"\b(?:свет|ламп|лент|подсветк|цвет|кельвин|к\b|k\b)", low):
+            target_kelvin = int(kelvin_m.group(1))
+            kelvin_label = f"{target_kelvin}K"
+        elif wants_warm and re.search(r"\b(?:свет|ламп|лент|подсветк|цвет|оттен|спектр|освещ)", low):
+            target_kelvin = 3000
+            kelvin_label = "тёплый свет"
+        elif wants_cold and re.search(r"\b(?:свет|ламп|лент|подсветк|цвет|оттен|спектр|освещ)", low):
+            target_kelvin = 5700
+            kelvin_label = "холодный свет"
+        elif wants_neutral and re.search(r"\b(?:свет|ламп|лент|подсветк|цвет|оттен|спектр|освещ)", low):
+            target_kelvin = 4200
+            kelvin_label = "нейтральный свет"
+
+        wants_light_adj = bool(
+            bri_m
+            or wants_brighter
+            or wants_dimmer
+            or target_kelvin is not None
+            or (color_rgb and re.search(r"\b(?:свет|ламп|лент|подсветк|wled|влед|клавиатур|цвет)\b", low))
+        )
 
         if not (is_on or is_off or is_toggle or wants_light_adj):
             return None
@@ -622,8 +647,10 @@ class ProdHAClient:
 
         dom = target_eid.split(".")[0]
 
-        # Brightness / color controls on lights
-        if dom == "light" and wants_light_adj and not (is_off and not color_rgb and not bri_m):
+        # Brightness / color / color-temp controls on lights
+        if dom == "light" and wants_light_adj and not (is_off and not color_rgb and not bri_m and target_kelvin is None):
+            attrs = st_obj.get("attributes") or {}
+            modes = set(attrs.get("supported_color_modes") or [])
             payload: dict[str, Any] = {"entity_id": target_eid}
             desc_parts = []
             if bri_m:
@@ -631,14 +658,32 @@ class ProdHAClient:
                 payload["brightness_pct"] = pct
                 desc_parts.append(f"яркость {pct}%")
             elif wants_brighter or wants_dimmer:
-                cur_bri = int(((st_obj.get("attributes") or {}).get("brightness") or 128))
+                cur_bri = int((attrs.get("brightness") or 128))
                 cur_pct = round(cur_bri * 100 / 255)
                 new_pct = min(100, cur_pct + 25) if wants_brighter else max(5, cur_pct - 25)
                 payload["brightness_pct"] = new_pct
                 desc_parts.append(f"яркость {new_pct}%")
-            if color_rgb:
-                payload["rgb_color"] = list(color_rgb)
-                desc_parts.append("цвет")
+            if target_kelvin is not None:
+                if "color_temp" in modes:
+                    min_k = int(attrs.get("min_color_temp_kelvin") or 2700)
+                    max_k = int(attrs.get("max_color_temp_kelvin") or 6500)
+                    clamped_k = max(min_k, min(max_k, target_kelvin))
+                    payload["color_temp_kelvin"] = clamped_k
+                    desc_parts.append(kelvin_label or f"{clamped_k}K")
+                elif "rgb" in modes:
+                    payload["rgb_color"] = [255, 165, 60] if target_kelvin <= 3400 else ([210, 230, 255] if target_kelvin >= 5000 else [255, 245, 230])
+                    desc_parts.append(kelvin_label or "оттенок")
+            elif color_rgb:
+                if "rgb" in modes or "hs" in modes:
+                    payload["rgb_color"] = list(color_rgb)
+                    desc_parts.append("цвет")
+                elif "color_temp" in modes:
+                    min_k = int(attrs.get("min_color_temp_kelvin") or 2700)
+                    max_k = int(attrs.get("max_color_temp_kelvin") or 6500)
+                    payload["color_temp_kelvin"] = max_k if color_rgb[2] > color_rgb[0] else min_k
+                    desc_parts.append("оттенок")
+            if len(payload) == 1:
+                return {"handled": True, "speech": f"Лампа «{target_label}» не поддерживает такую настройку цвета.", "route": "prod_ha_unsupported", "fx": None}
             ok = await self.call_service("light", "turn_on", payload)
             return {
                 "handled": True,

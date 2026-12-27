@@ -3190,6 +3190,7 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             r"режим\w*\s+(?:работы|тишины|гостей|самоуничтожен\w*|ночн\w*|фокус\w*|экрана|дисплея)|"
             r"протокол\w*\s+\S+|самоуничтожен\w*|полн\w*\s+диагностик\w*|полн\w*\s+отчет\w*|проверь\s+все\s+систем\w*|"
             r"душно|жарко|холодно|мне\s+темно|слишком\s+ярко|кто\s+дома|найди\s+(?:мой\s+)?телефон|"
+            r"свет\s+ламп\w*|цвет\s+ламп\w*|яркость\s+ламп\w*|сделай\s+(?:свет|цвет|ламп\w*|ярче|поярче|потемнее|потусклее|тепл\w*|холодн\w*|нейтральн\w*)|"
             r"не\s+(?:на|в)\s+\d|заказал\w*|приехал\w*|забудь\s+про|запомни\s+(?:этот\s+)?трек|штор\w*|открой\s+\S+|закрой\s+\S+|склад\w*|инвентар\w*|детал\w*|что\s+едет|что\s+заказано|потерял\s+телефон|смотрим\s+фильм|пришли\s+гости|гости\s+ушли|очень\s+темно|слишком\s+темно|темновато|очень\s+ярко|слепит|режет\s+глаза|что\s+с\s+воздухом|свежо\s+ли|проветри\w*|зябко|замерз|какое\s+давление|во\s+сколько\s+(?:сегодня\s+)?(?:рассвет|закат)|что\s+(?:сейчас\s+)?играет|что\s+за\s+песня|лайкни|были\s+ли\s+люди|пропорци\w*\s+воды|чем\s+заменить|какой\s+(?:трек|песн\w*)|яркость\s+(?:экран\w*|диспле\w*)|экран\w*\s+(?:поярче|потемнее|ночн\w*)|"
             r"я\s+дома|мы\s+дома|я\s+приш[ее]л|я\s+вернулс\w*|я\s+ухожу|спокойной\s+ночи|добр\w+\s+(?:утро|день|вечер)|спасибо|благодарю)\b",
             _t_norm_addr,
@@ -3846,6 +3847,20 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
                     else "esp32_s3_jarvis_test_play_device_off_sound"
                 )
                 asyncio.create_task(scheduler._ha_post(f"/api/services/esphome/{_fx_svc}", {}))
+                try:
+                    db.add_voice_event(
+                        transcript=req.text.strip(),
+                        speaker_name=sp_name,
+                        speaker_role=sp_role,
+                        speaker_score=sp_score,
+                        rms_dbfs=rms,
+                        wake_cutoff=scheduler.current_wake_cutoff,
+                        route=f"{_pr_route}_fx",
+                        brain_ms=int((time.monotonic() - t0) * 1000),
+                        total_ms=int((time.monotonic() - t0) * 1000),
+                    )
+                except Exception:
+                    pass
                 return _resp(handled=True, speech="", silent_close=True, cont=False, route=f"{_pr_route}_fx")
             return _resp(handled=True, speech=_prod_res["speech"], cont=follow_up_active, route=_pr_route)
 
