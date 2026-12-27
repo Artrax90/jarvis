@@ -328,6 +328,7 @@ class JarvisScheduler:
 
         done_labels: list[str] = []
         failed_labels: list[str] = []
+        spoken_parts: list[str] = []
         conv_base = f"jarvis_routine_{rt.get('id', 0)}"
 
         for idx, step in enumerate(steps):
@@ -338,10 +339,28 @@ class JarvisScheduler:
 
             if kind == "delay":
                 try:
-                    sec = max(0.2, min(30.0, float(step.get("seconds") or 1.0)))
+                    sec = max(0.2, min(60.0, float(step.get("seconds") or 1.0)))
                 except (TypeError, ValueError):
                     sec = 1.0
                 await asyncio.sleep(sec)
+                done_labels.append(f"пауза {sec:g} с")
+                continue
+
+            if kind == "speak":
+                say_txt = str(step.get("text") or step.get("message") or "").strip()
+                if say_txt:
+                    spoken_parts.append(say_txt)
+                    done_labels.append(label or "озвучка")
+                continue
+
+            if kind == "telegram":
+                tg_txt = str(step.get("text") or step.get("message") or "").strip()
+                if tg_txt:
+                    ok_tg, _ = await self.send_telegram(tg_txt)
+                    if ok_tg:
+                        done_labels.append(label or "Telegram")
+                    else:
+                        failed_labels.append(label or "Telegram")
                 continue
 
             if kind == "ha_service":
@@ -368,10 +387,13 @@ class JarvisScheduler:
                     failed_labels.append(label)
 
         title = str(rt.get("title") or "Сценарий").strip()
-        if done_labels and not failed_labels:
+        if spoken_parts and not failed_labels:
+            speech = " ".join(spoken_parts)
+        elif done_labels and not failed_labels:
             speech = f"Сценарий «{title}» выполнен, сэр: {', '.join(done_labels[:4])}."
         elif done_labels:
-            speech = f"Сценарий «{title}» выполнен частично ({len(done_labels)} из {len(done_labels) + len(failed_labels)}): {', '.join(done_labels[:3])}."
+            extra = f" {' '.join(spoken_parts)}" if spoken_parts else ""
+            speech = f"Сценарий «{title}» выполнен частично ({len(done_labels)} из {len(done_labels) + len(failed_labels)}): {', '.join(done_labels[:3])}.{extra}"
         elif failed_labels:
             speech = f"Не удалось выполнить шаги сценария «{title}»: {', '.join(failed_labels[:3])}."
         else:
@@ -894,8 +916,31 @@ class JarvisScheduler:
                         elif bh is not None:
                             ok_hr = hr < int(bh)
                         if ok_hr:
-                            _LOGGER.info("Executing state routine #%s: %s", rt["id"], rt["action_text"])
-                            asyncio.create_task(self.execute_routine(rt))
+                            # Also check any extra AND conditions stored in trigger.conditions
+                            extra_ok = True
+                            raw_conds = spec.get("conditions")
+                            if isinstance(raw_conds, list):
+                                for c in raw_conds:
+                                    if not isinstance(c, dict):
+                                        continue
+                                    ct = str(c.get("type") or "")
+                                    if ct == "state":
+                                        ceid = str(c.get("entity_id") or "")
+                                        cwant = str(c.get("to_state") or c.get("state") or "")
+                                        if ceid and ceid != eid and cwant:
+                                            if cur_map.get(ceid, "").lower() != cwant.lower():
+                                                extra_ok = False
+                                                break
+                                    elif ct == "time_range":
+                                        cah, cbh = c.get("after_hour"), c.get("before_hour")
+                                        if cah is not None and cbh is not None:
+                                            ok_c = (hr >= int(cah) or hr < int(cbh)) if int(cah) > int(cbh) else (int(cah) <= hr < int(cbh))
+                                            if not ok_c:
+                                                extra_ok = False
+                                                break
+                            if extra_ok:
+                                _LOGGER.info("Executing state routine #%s: %s", rt["id"], rt["action_text"])
+                                asyncio.create_task(self.execute_routine(rt))
             self._last_entity_states = cur_map
 
         # 4. Habit evening watch reminders
@@ -1293,6 +1338,26 @@ class JarvisScheduler:
                     self.db.mark_alarm_fired(al["id"], fired_key, keep_enabled=keep_enabled)
                     _LOGGER.info("Triggering alarm #%s at %s", al["id"], fired_key)
                     self._ring_task = asyncio.create_task(self._ring_alarm_loop(al))
+                # 2c. Adaptive Display Brightness & Volume Schedule (transitions once per phase)
+                if self.db.get_setting("adaptive_disp_enabled", "0") == "1":
+                    try:
+                        ns = (self.db.get_setting("adaptive_disp_night_start", "23:30") or "23:30").split(":")
+                        ne = (self.db.get_setting("adaptive_disp_night_end", "07:30") or "07:30").split(":")
+                        cur_m = now.hour * 60 + now.minute
+                        s_m = int(ns[0]) * 60 + int(ns[1])
+                        e_m = int(ne[0]) * 60 + int(ne[1])
+                        is_night = (cur_m >= s_m or cur_m < e_m) if s_m > e_m else (s_m <= cur_m < e_m)
+                        phase = "night" if is_night else "day"
+                        if self.db.get_setting("adaptive_disp_last_phase", "") != phase:
+                            bri = max(0, min(100, int(float(self.db.get_setting(f"adaptive_disp_{phase}_bri", "20" if is_night else "100")))))
+                            vol = max(0, min(100, int(float(self.db.get_setting(f"adaptive_disp_{phase}_vol", "30" if is_night else "50")))))
+                            self.db.set_setting("adaptive_disp_last_phase", phase)
+                            _LOGGER.info("Adaptive display phase -> %s (bri=%d%%, vol=%d%%)", phase, bri, vol)
+                            asyncio.create_task(self._ha_post("/api/services/number/set_value", {"entity_id": "number.dzharvis_kolonka_test_iarkost_displeia", "value": bri}))
+                            asyncio.create_task(self._ha_post("/api/services/number/set_value", {"entity_id": "number.dzharvis_kolonka_test_gromkost_kolonki", "value": vol}))
+                    except Exception as _ade:
+                        _LOGGER.debug("adaptive display tick error: %s", _ade)
+
                 # 2b. Cron Voice Routines ("каждый день в HH:MM ...")
                 for rt in self.db.list_routines(only_enabled=True):
                     if rt.get("trigger_type") != "cron":

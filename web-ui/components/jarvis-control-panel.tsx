@@ -1,6 +1,8 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AutomationBuilder } from './automation-builder'
+import { LiveWidgets } from './live-widgets'
 import {
   Activity,
   AlarmClock,
@@ -64,6 +66,7 @@ import {
   createDbBackup,
   deleteArtistAlias,
   createRoutine,
+  createRoutineStructured,
   createSkill,
   deleteAlarm,
   deleteManagedServer,
@@ -80,8 +83,10 @@ import {
   flushDndBuffer,
   getAnalytics,
   getAuthStatus,
+  getDisplayBrightness,
   getFlashInfo,
   getHaClimate,
+  getHaEntities,
   getHaInspection,
   getManagedServers,
   getSettings,
@@ -100,6 +105,7 @@ import {
   saveSettings,
   sendTelegramTest,
   setAdaptiveWake,
+  setDisplayBrightness,
   setGuardConfig,
   setModes,
   setVoiceConfig,
@@ -111,20 +117,24 @@ import {
   toggleRoutine,
   toggleSkill,
   updateHaIgnore,
+  updateRoutine,
   upsertProfile,
   type AnalyticsPayload,
   type FlashInfo,
+  type HaAutomationEntity,
   type HaClimateResult,
   type HaInspectionResult,
   type HaSyncResult,
   type JarvisSettings,
+  type RoutineStepItem,
+  type VoiceRoutineItem,
   type JarvisUiState,
   type ManagedServerItem,
   type VisionStatus,
 } from '@/lib/jarvis-api'
 
 type Language = 'EN' | 'RU'
-type View = 'dashboard' | 'analytics' | 'settings' | 'flasher'
+type View = 'dashboard' | 'live' | 'automations' | 'analytics' | 'settings' | 'flasher'
 
 const labels = {
   EN: {
@@ -332,6 +342,9 @@ function formatTurnTime(ts: number, lang: Language): string {
 
 export default function JarvisControlPanel() {
   const [lang, setLang] = useState<Language>('RU')
+  const [theme, setTheme] = useState<'light' | 'dark'>('light')
+  const [dispBri, setDispBri] = useState<number>(100)
+  const [dispBriLoaded, setDispBriLoaded] = useState(false)
   const [view, setView] = useState<View>('dashboard')
   const [collapsed, setCollapsed] = useState(false)
   const [mobileNav, setMobileNav] = useState(false)
@@ -406,6 +419,20 @@ export default function JarvisControlPanel() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const [routineText, setRoutineText] = useState('')
   const [routineBusy, setRoutineBusy] = useState(false)
+  const [showBuilder, setShowBuilder] = useState(false)
+  const [editRoutineId, setEditRoutineId] = useState<number | null>(null)
+  const [rbTitle, setRbTitle] = useState('')
+  const [rbType, setRbType] = useState<'phrase' | 'cron' | 'state'>('phrase')
+  const [rbPhrases, setRbPhrases] = useState('')
+  const [rbTime, setRbTime] = useState('23:00')
+  const [rbWeekdays, setRbWeekdays] = useState('')
+  const [rbEntity, setRbEntity] = useState('binary_sensor.dzharvis_kolonka_test_prisutstvie_radar')
+  const [rbState, setRbState] = useState('off')
+  const [rbSteps, setRbSteps] = useState<RoutineStepItem[]>([{ kind: 'ha_service', domain: 'light', service: 'turn_off', data: { entity_id: '' } }])
+  const [autoEntities, setAutoEntities] = useState<HaAutomationEntity[]>([])
+  const [haEntitiesBusy, setHaEntitiesBusy] = useState(false)
+  const [haDomainFilter, setHaDomainFilter] = useState<string>('all')
+  const [haSearch, setHaSearch] = useState<string>('')
   const [analytics, setAnalytics] = useState<AnalyticsPayload | null>(null)
   const [enrollName, setEnrollName] = useState('')
   const [enrollRole, setEnrollRole] = useState<'owner' | 'family' | 'guest'>('owner')
@@ -602,6 +629,46 @@ export default function JarvisControlPanel() {
   const userName = String(settings.user_name || state.profile.find((p) => p.key_name === 'preferred_name')?.value_text || 'Artrax')
   const { eyebrow, title } = formatGreeting(lang, userName)
   const subtitle = night ? t.subtitleNight : dnd ? t.subtitleDnd : t.subtitleCalm
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem('jarvis_theme')
+      if (saved === 'dark' || saved === 'light') {
+        setTheme(saved)
+        document.documentElement.setAttribute('data-theme', saved)
+      }
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const toggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark'
+    setTheme(next)
+    document.documentElement.setAttribute('data-theme', next)
+    try {
+      window.localStorage.setItem('jarvis_theme', next)
+    } catch {
+      // ignore
+    }
+  }
+
+  useEffect(() => {
+    if (dispBriLoaded) return
+    void getDisplayBrightness()
+      .then((res) => {
+        if (res.ok && typeof res.value === 'number') setDispBri(res.value)
+        setDispBriLoaded(true)
+      })
+      .catch(() => setDispBriLoaded(true))
+  }, [dispBriLoaded])
+
+  const handleDisplayBrightnessChange = (val: number) => {
+    setDispBri(val)
+    void setDisplayBrightness(val).then((res) => {
+      if (!res.ok) notify(lang === 'RU' ? 'Не удалось изменить яркость дисплея' : 'Failed to set display brightness')
+    })
+  }
 
   const handleModeToggle = async (patch: { night_mode?: boolean; night_auto?: boolean; dnd_mode?: boolean }) => {
     try {
@@ -807,6 +874,184 @@ export default function JarvisControlPanel() {
       setRecordingIntercom(true)
     } catch {
       notify(lang === 'RU' ? 'Нет доступа к микрофону браузера' : 'Microphone permission denied')
+    }
+  }
+
+  const loadHaEntities = useCallback(async () => {
+    setHaEntitiesBusy(true)
+    try {
+      const res = await getHaEntities()
+      if (res.ok && Array.isArray(res.entities)) {
+        setAutoEntities(res.entities)
+      }
+    } catch {
+      // ignore
+    } finally {
+      setHaEntitiesBusy(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (view === 'automations' && autoEntities.length === 0 && !haEntitiesBusy) {
+      void loadHaEntities()
+    }
+  }, [view, autoEntities.length, haEntitiesBusy, loadHaEntities])
+
+  const filteredHaEntities = useMemo(() => {
+    const q = haSearch.trim().toLowerCase()
+    return autoEntities.filter((e) => {
+      if (haDomainFilter !== 'all' && e.domain !== haDomainFilter) return false
+      if (q && !e.name.toLowerCase().includes(q) && !e.entity_id.toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [autoEntities, haDomainFilter, haSearch])
+
+  const resetBuilder = () => {
+    setEditRoutineId(null)
+    setRbTitle('')
+    setRbType('phrase')
+    setRbPhrases('')
+    setRbTime('23:00')
+    setRbWeekdays('')
+    setRbEntity('binary_sensor.dzharvis_kolonka_test_prisutstvie_radar')
+    setRbState('off')
+    setRbSteps([{ kind: 'command', text: '', label: '' }])
+  }
+
+  const openEditBuilder = (rt: VoiceRoutineItem) => {
+    setEditRoutineId(rt.id)
+    setRbTitle(rt.title || '')
+    const tt = (rt.trigger_type === 'cron' || rt.trigger_type === 'state' ? rt.trigger_type : 'phrase') as 'phrase' | 'cron' | 'state'
+    setRbType(tt)
+    const trig = (rt.trigger || {}) as Record<string, unknown>
+    if (tt === 'phrase') {
+      const phs = Array.isArray(trig.phrases) ? trig.phrases.map(String) : []
+      setRbPhrases(phs.join(', '))
+    } else if (tt === 'cron') {
+      setRbTime(String(trig.hhmm || '23:00'))
+      setRbWeekdays(String(trig.weekdays || ''))
+    } else {
+      setRbEntity(String(trig.entity_id || 'binary_sensor.dzharvis_kolonka_test_prisutstvie_radar'))
+      setRbState(String(trig.to_state || 'off'))
+    }
+    const st = Array.isArray(rt.steps) && rt.steps.length > 0 ? rt.steps : [{ kind: 'command', text: rt.action_text || '', label: rt.action_text || '' }]
+    setRbSteps(st.map((s) => ({ ...s })))
+    setShowBuilder(true)
+  }
+
+  const applyRoutineTemplate = (tpl: 'sleep' | 'away' | 'work' | 'guests') => {
+    setEditRoutineId(null)
+    setShowBuilder(true)
+    if (tpl === 'sleep') {
+      setRbTitle('Пора спать')
+      setRbType('phrase')
+      setRbPhrases('пора спать, ночной протокол')
+      setRbSteps([
+        { kind: 'command', text: 'выключи весь свет', label: 'выключить весь свет' },
+        { kind: 'command', text: 'включи ночник на 20 минут', label: 'ночник на 20 мин' },
+        { kind: 'command', text: 'погода на завтра', label: 'погода на завтра' },
+        { kind: 'speak', text: 'Ночной протокол активирован. Спокойной ночи, сэр.', label: 'пожелать спокойной ночи' },
+      ])
+    } else if (tpl === 'away') {
+      setRbTitle('Я ушёл из дома')
+      setRbType('state')
+      setRbEntity('binary_sensor.dzharvis_kolonka_test_prisutstvie_radar')
+      setRbState('off')
+      setRbSteps([
+        { kind: 'command', text: 'выключи весь свет', label: 'выключить свет' },
+        { kind: 'command', text: 'включи охрану', label: 'включить охрану' },
+        { kind: 'telegram', text: '🏠 Никого нет дома: свет выключен, охрана включена.', label: 'уведомить в TG' },
+      ])
+    } else if (tpl === 'work') {
+      setRbTitle('Режим работы')
+      setRbType('phrase')
+      setRbPhrases('режим работы, протокол фокус')
+      setRbSteps([
+        { kind: 'command', text: 'протокол тишины', label: 'тишина и фокус' },
+        { kind: 'speak', text: 'Режим фокуса включён. Не беспокою без срочности.', label: 'подтвердить' },
+      ])
+    } else {
+      setRbTitle('К нам гости')
+      setRbType('phrase')
+      setRbPhrases('к нам гости, режим гостей')
+      setRbSteps([
+        { kind: 'command', text: 'к нам гости', label: 'режим гостей' },
+        { kind: 'telegram', text: '🎉 Активирован режим гостей на 3 часа.', label: 'уведомить в TG' },
+      ])
+    }
+  }
+
+  const handleSaveBuilder = async () => {
+    const title = rbTitle.trim()
+    if (!title || routineBusy) {
+      notify(lang === 'RU' ? 'Введите название сценария' : 'Enter routine title')
+      return
+    }
+    const cleanSteps = rbSteps
+      .map((s) => {
+        if (s.kind === 'delay') {
+          const sec = Math.max(1, Math.min(60, Number(s.seconds || 5)))
+          return { kind: 'delay', seconds: sec, label: `пауза ${sec} сек` }
+        }
+        if (s.kind === 'ha_service') {
+          const dom = (s.domain || 'light').trim()
+          const svc = (s.service || 'turn_off').trim()
+          const curData = (s.data as Record<string, unknown> | undefined) || {}
+          const eid = String(curData.entity_id || '').trim()
+          if (!eid) return null
+          const outData: Record<string, unknown> = { entity_id: eid }
+          if (curData.brightness_pct !== undefined && curData.brightness_pct !== '' && Number(curData.brightness_pct) > 0) {
+            outData.brightness_pct = Math.max(1, Math.min(100, Number(curData.brightness_pct)))
+          }
+          const entMeta = autoEntities.find((x) => x.entity_id === eid)
+          const svcLbl = svc === 'turn_on' ? 'Вкл' : svc === 'turn_off' ? 'Выкл' : svc === 'toggle' ? 'Перекл' : svc
+          const niceLbl = entMeta ? `${svcLbl}: ${entMeta.name}` : `${dom}.${svc} ${eid}`
+          return { kind: 'ha_service', domain: dom, service: svc, data: outData, label: niceLbl.slice(0, 60) }
+        }
+        const txt = (s.text || '').trim()
+        if (!txt) return null
+        return { kind: s.kind, text: txt, label: (s.label || txt).slice(0, 60) }
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+    if (cleanSteps.length === 0) {
+      notify(lang === 'RU' ? 'Добавьте хотя бы один шаг' : 'Add at least one step')
+      return
+    }
+    let triggerObj: Record<string, unknown> = {}
+    if (rbType === 'phrase') {
+      const phrases = rbPhrases
+        .split(',')
+        .map((p) => p.trim().toLowerCase())
+        .filter(Boolean)
+      if (!phrases.length) phrases.push(title.toLowerCase())
+      triggerObj = { phrases }
+    } else if (rbType === 'cron') {
+      triggerObj = { hhmm: rbTime.trim() || '23:00', weekdays: rbWeekdays.trim() }
+    } else {
+      triggerObj = { entity_id: rbEntity.trim(), to_state: rbState.trim() || 'off' }
+    }
+    setRoutineBusy(true)
+    try {
+      const payload = {
+        title,
+        trigger_type: rbType,
+        trigger_json: JSON.stringify(triggerObj),
+        steps: cleanSteps,
+      }
+      const res = editRoutineId ? await updateRoutine(editRoutineId, payload) : await createRoutineStructured(payload)
+      if (res.ok) {
+        if (res.routines) setState((prev) => ({ ...prev, routines: res.routines }))
+        else await loadAll(true)
+        notify(editRoutineId ? 'Сценарий обновлён' : 'Сценарий создан')
+        resetBuilder()
+        setShowBuilder(false)
+      } else {
+        notify(res.error || 'Не удалось сохранить сценарий')
+      }
+    } catch {
+      notify('Ошибка сохранения сценария')
+    } finally {
+      setRoutineBusy(false)
     }
   }
 
@@ -1172,6 +1417,8 @@ export default function JarvisControlPanel() {
 
   const navItems: [View, typeof Activity, string][] = [
     ['dashboard', Activity, t.dashboard],
+    ['live', Sparkles, lang === 'RU' ? 'Live-виджеты' : 'Live HUD'],
+    ['automations', Zap, lang === 'RU' ? 'Автоматизации' : 'Automations'],
     ['analytics', BarChart3, t.analytics],
     ['settings', Settings2, t.settings],
     ['flasher', Radio, t.flasher],
@@ -1322,11 +1569,15 @@ export default function JarvisControlPanel() {
               <strong>
                 {view === 'dashboard'
                   ? t.dashboard
-                  : view === 'analytics'
-                    ? t.analytics
-                    : view === 'settings'
-                      ? t.settings
-                      : t.flasher}
+                  : view === 'live'
+                    ? (lang === 'RU' ? 'Live-виджеты' : 'Live HUD')
+                    : view === 'automations'
+                      ? (lang === 'RU' ? 'Автоматизации' : 'Automations')
+                      : view === 'analytics'
+                        ? t.analytics
+                        : view === 'settings'
+                          ? t.settings
+                          : t.flasher}
               </strong>
             </div>
           </div>
@@ -1335,6 +1586,16 @@ export default function JarvisControlPanel() {
               <span className="live-dot" />
               <span>{state._mock ? t.offline : t.online}</span>
             </div>
+            <div className="top-divider" />
+            <button
+              type="button"
+              className="icon-button"
+              onClick={toggleTheme}
+              title={theme === 'dark' ? (lang === 'RU' ? 'Светлая тема' : 'Light theme') : (lang === 'RU' ? 'Тёмная тема' : 'Dark theme')}
+              aria-label="Переключить тему"
+            >
+              {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
             <div className="top-divider" />
             <div className="language">
               <Languages size={14} />
@@ -1433,6 +1694,28 @@ export default function JarvisControlPanel() {
                   {guardNoise !== null && <span style={{ opacity: 0.72, fontSize: 12 }}>({guardNoise.toFixed(0)} дБ)</span>}
                   <span className="mode-indicator" />
                 </button>
+                <div
+                  className="mode-chip"
+                  style={{ cursor: 'default', gap: 8, paddingInline: 12 }}
+                  title={lang === 'RU' ? 'Яркость дисплея колонки (GC9A01)' : 'Speaker display brightness'}
+                >
+                  <Sun size={13} />
+                  <span>{lang === 'RU' ? 'Экран' : 'Display'}</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={dispBri}
+                    aria-label={lang === 'RU' ? 'Яркость дисплея' : 'Display brightness'}
+                    onChange={(e) => setDispBri(Number(e.target.value))}
+                    onMouseUp={(e) => handleDisplayBrightnessChange(Number((e.target as HTMLInputElement).value))}
+                    onTouchEnd={(e) => handleDisplayBrightnessChange(Number((e.target as HTMLInputElement).value))}
+                    onKeyUp={(e) => handleDisplayBrightnessChange(Number((e.target as HTMLInputElement).value))}
+                    style={{ width: 88, accentColor: '#7c3aed', cursor: 'pointer' }}
+                  />
+                  <b style={{ minWidth: 34, textAlign: 'right', fontSize: 12 }}>{dispBri}%</b>
+                </div>
               </div>
 
               <div className="dashboard-grid">
@@ -2023,88 +2306,6 @@ export default function JarvisControlPanel() {
                     </div>
                   </div>
                 </Panel>
-
-                <Panel
-                  title={lang === 'RU' ? 'Голосовые рутины' : 'Voice Routines'}
-                  icon={Zap}
-                  action={<span style={{ fontSize: 12.5, color: '#86868b', fontWeight: 500 }}>{routines.length}</span>}
-                >
-                  <div className="skill-prompt">
-                    <input
-                      aria-label={lang === 'RU' ? 'Правило рутины' : 'Routine rule'}
-                      placeholder={
-                        lang === 'RU'
-                          ? 'Сделай сцену "Пора спать": выкл свет, ночник 15% или Когда говорю...'
-                          : 'e.g. Create scene Bedtime: lights off, speaker 20%...'
-                      }
-                      value={routineText}
-                      onChange={(e) => setRoutineText(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && void handleCreateRoutine()}
-                    />
-                    <button onClick={() => void handleCreateRoutine()} disabled={routineBusy}>
-                      {routineBusy ? <LoaderCircle size={13} className="spin" /> : <Plus size={13} />}
-                      {lang === 'RU' ? 'Добавить' : 'Add'}
-                    </button>
-                  </div>
-                  {routines.length === 0 ? (
-                    <p style={{ color: '#86868b', fontSize: 13.5, margin: 0 }}>
-                      {lang === 'RU'
-                        ? 'Рутин пока нет. Задайте сцену, расписание, триггер «когда говорю...» или правьте их голосом.'
-                        : 'No voice routines yet.'}
-                    </p>
-                  ) : (
-                    routines.map((rt) => (
-                      <div className="skill-row" key={rt.id}>
-                        <span className="skill-glyph">
-                          <Zap size={16} />
-                        </span>
-                        <div>
-                          <strong>
-                            {rt.title}{' '}
-                            <span style={{ fontSize: 11, fontWeight: 500, color: '#86868b', marginLeft: 4 }}>
-                              {rt.trigger_type === 'phrase' ? 'сцена' : rt.trigger_type === 'cron' ? 'расписание' : 'триггер'}
-                              {rt.steps && rt.steps.length > 1 ? ` · ${rt.steps.length} ш.` : ''}
-                            </span>
-                          </strong>
-                          <small>{rt.action_text}</small>
-                        </div>
-                        <button
-                          type="button"
-                          className="outline-button"
-                          style={{ padding: '4px 8px', fontSize: 12 }}
-                          title={lang === 'RU' ? 'Выполнить сейчас' : 'Run now'}
-                          onClick={() =>
-                            void runRoutine(rt.id).then((res) => {
-                              notify(res.speech || (lang === 'RU' ? 'Сценарий выполнен' : 'Executed'))
-                            })
-                          }
-                        >
-                          <Play size={12} />
-                        </button>
-                        <Toggle
-                          checked={Boolean(rt.enabled)}
-                          label={`Toggle ${rt.title}`}
-                          onChange={() =>
-                            void toggleRoutine(rt.id).then((res) => {
-                              if (res.routines) setState((prev) => ({ ...prev, routines: res.routines }))
-                            })
-                          }
-                        />
-                        <button
-                          className="remove-skill"
-                          aria-label={lang === 'RU' ? 'Удалить рутину' : 'Delete routine'}
-                          onClick={() =>
-                            void deleteRoutine(rt.id).then((res) => {
-                              if (res.routines) setState((prev) => ({ ...prev, routines: res.routines }))
-                            })
-                          }
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      </div>
-                    ))
-                  )}
-                </Panel>
               </div>
 
               <div className="bottom-note">
@@ -2117,6 +2318,16 @@ export default function JarvisControlPanel() {
                 </button>
               </div>
             </>
+          )}
+
+          {view === 'live' && <LiveWidgets notify={notify} />}
+
+          {view === 'automations' && (
+            <AutomationBuilder
+              routines={routines}
+              onRoutinesChange={(next) => setState((prev) => ({ ...prev, routines: next }))}
+              notify={notify}
+            />
           )}
 
           {view === 'analytics' && (

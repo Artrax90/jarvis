@@ -85,6 +85,9 @@ from .skills_engine import (
     execute_skill_by_ref,
     match_and_execute_skill,
 )
+from .live_features import handle_ada_voice_skill
+from .routers_ext import build_live_router
+from .smart_skills import handle_smart_speaker_skill
 from .speaker_id import SpeakerIdentifier
 from .smart_turn import SmartTurnDetector
 from .tg_gateway import JarvisTelegramGateway
@@ -1154,9 +1157,12 @@ class GuardConfigPayload(BaseModel):
 class RoutineCreatePayload(BaseModel):
     text: str = ""
     title: str = ""
-    trigger_type: str = "cron"
+    trigger_type: str = "phrase"
     trigger_json: str = "{}"
     action_text: str = ""
+    steps_json: str = ""
+    steps: list[dict] | None = None
+    enabled: bool | None = None
 
 
 @app.get("/api/media/now_playing")
@@ -1430,11 +1436,47 @@ async def api_create_routine(req: RoutineCreatePayload) -> dict:
         res = await create_voice_routine(req.text.strip(), db, scheduler)
         if res:
             return {**res, "routines": db.list_routines()}
-        return {"ok": False, "error": "Не удалось распознать условие или расписание. Пример: «Каждый будний день в 08:30 включи радио»"}
-    if not req.action_text.strip():
-        return {"ok": False, "error": "Укажите действие"}
-    rt = db.add_routine(req.title or req.action_text, req.trigger_type, req.trigger_json, req.action_text)
+        return {"ok": False, "error": "Не удалось распознать условие или расписание. Пример: «если я сказал \"пора спать\", то выключи свет и включи ночник на 20 минут»"}
+    steps_list = req.steps if isinstance(req.steps, list) else []
+    steps_raw = req.steps_json.strip() if req.steps_json.strip() else (json.dumps(steps_list, ensure_ascii=False) if steps_list else "[]")
+    if not req.action_text.strip() and steps_list:
+        act_txt = "; ".join(str(s.get("label") or s.get("text") or s.get("kind") or "").strip() for s in steps_list if isinstance(s, dict) and (s.get("label") or s.get("text")))
+    else:
+        act_txt = req.action_text.strip()
+    if not act_txt and steps_raw == "[]":
+        return {"ok": False, "error": "Укажите хотя бы одно действие"}
+    rt = db.add_routine(
+        req.title or act_txt or "Новая автоматизация",
+        req.trigger_type or "phrase",
+        req.trigger_json or "{}",
+        act_txt or req.title or "Сценарий",
+        steps_json=steps_raw,
+    )
+    if req.enabled is False:
+        rt = db.update_routine(rt["id"], enabled=False) or rt
     return {"ok": True, "routine": rt, "routines": db.list_routines()}
+
+
+@app.put("/api/routines/{rid}")
+async def api_update_routine(rid: int, req: RoutineCreatePayload) -> dict:
+    existing = db.get_routine(rid)
+    if not existing:
+        return JSONResponse({"ok": False, "error": "Рутина не найдена"}, status_code=404)
+    steps_list = req.steps if isinstance(req.steps, list) else None
+    steps_raw = req.steps_json.strip() if req.steps_json.strip() else (json.dumps(steps_list, ensure_ascii=False) if steps_list is not None else None)
+    act_txt = req.action_text.strip() if req.action_text.strip() else None
+    if act_txt is None and steps_list is not None:
+        act_txt = "; ".join(str(s.get("label") or s.get("text") or "").strip() for s in steps_list if isinstance(s, dict) and (s.get("label") or s.get("text")))
+    rt = db.update_routine(
+        rid,
+        title=req.title if req.title.strip() else None,
+        trigger_type=req.trigger_type if req.trigger_type else None,
+        trigger_json=req.trigger_json if req.trigger_json else None,
+        action_text=act_txt,
+        steps_json=steps_raw,
+        enabled=req.enabled,
+    )
+    return {"ok": rt is not None, "routine": rt, "routines": db.list_routines()}
 
 
 @app.post("/api/routines/{rid}/toggle")
@@ -2018,6 +2060,9 @@ async def media_recognize_music(req: RecognizeMusicPayload | None = None) -> dic
         "mode": "instant" if use_instant else "listen",
         "speech": "Секунду, проверяю буфер..." if use_instant else "Секунду, слушаю музыку...",
     }
+
+
+app.include_router(build_live_router(db, scheduler))
 
 
 @app.get("/ha/states")
@@ -2978,6 +3023,12 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             )
             return _resp(handled=True, speech="", route="quiet_bleed_ignored", silent_close=True, cont=False)
 
+    # 2a-pre. Never silently drop an utterance that matches a user's saved phrase automation (e.g. "полночь")
+    if not str(req.conversation_id or "").startswith("jarvis_routine_"):
+        _pre_ph = await match_and_execute_phrase_routine(t_clean, db, scheduler)
+        if _pre_ph is not None:
+            return _resp(handled=True, speech=_pre_ph["speech"], cont=follow_up_active, route="phrase_routine")
+
     if (
         not _is_direct_addr
         and "джарвис" not in _t_norm_addr
@@ -3446,6 +3497,26 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             speech="Нет, по радару в комнате сейчас никого нет.",
             cont=follow_up_active,
             route="radar_empty",
+        )
+
+    # 4f4. Built-in Smart Speaker Skills (contextual, everyday, conditional, Tony Stark modes, full diagnostics)
+    _ss_res = await handle_smart_speaker_skill(req.raw_text or req.text, t_clean, db, scheduler, sat, mp)
+    if _ss_res is not None:
+        return _resp(
+            handled=True,
+            speech=_ss_res["speech"],
+            cont=follow_up_active,
+            route=_ss_res.get("route", "smart_skill"),
+        )
+
+    # 4f5. Naz Louis (ADA) inspired skills (travel duration, saved addresses, pc-agent)
+    _ada_res = await handle_ada_voice_skill(req.raw_text or req.text, t_clean, db)
+    if _ada_res is not None:
+        return _resp(
+            handled=True,
+            speech=_ada_res["speech"],
+            cont=follow_up_active,
+            route=_ada_res.get("route", "ada_skill"),
         )
 
     # 4g. Frigate Camera & On-Demand Vision (Variant B privacy)

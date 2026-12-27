@@ -280,7 +280,7 @@ _SCENE_CREATE_RE = re.compile(
     r"(?:сделай|создай|добавь|настрой|задай|запомни|сохрани)\s+"
     r"(?:нов(?:ую|ый|ое)\s+)?(?:сцен\w*|сценари\w*|автоматизац\w*|рутин\w*|правил\w*)"
     r"|(?:сделай|настрой|сделаем)\s+так\s*,?\s*чтобы\b"
-    r"|когда\s+я\s+(?:говорю|скажу|произношу)\b"
+    r"|(?:когда|если)\s+я\s+(?:говорю|скажу|сказал|произношу|произнесу|спрошу|напишу)\b"
     r")",
     re.IGNORECASE,
 )
@@ -335,9 +335,9 @@ def _format_ha_entities_compact(states: list | None) -> str:
 
 
 def _extract_quoted_or_clause_parts(raw: str) -> tuple[str, str]:
-    """Extract (trigger_phrase, actions_body) from natural phrases like 'сделай так чтобы когда я говорю X то Y'."""
+    """Extract (trigger_phrase, actions_body) from natural phrases like 'если я сказал X, то Y'."""
     m_say = re.search(
-        r"когда\s+я\s+(?:говорю|скажу|произношу)\s+[«\"']?(.+?)[»\"']?(?:\s*,\s*|\s+)(?:то\s+|долж\w*\s+|пусть\s+)(.+)$",
+        r"(?:когда|если)\s+я\s+(?:говорю|скажу|сказал|произношу|произнесу|спрошу|напишу)\s+[«\"']?(.+?)[»\"']?(?:\s*,\s*|\s+)(?:то\s+(?:ты\s+)?|долж\w*\s+|пусть\s+|ты\s+)(.+)$",
         raw,
         re.IGNORECASE,
     )
@@ -355,13 +355,29 @@ def _extract_quoted_or_clause_parts(raw: str) -> tuple[str, str]:
 
 def _split_action_clauses_fallback(actions_raw: str) -> list[dict]:
     """Deterministic fallback splitting compound Russian clauses into runnable Jarvis steps."""
-    cleaned = re.sub(r"\b(?:это\s+делает|то\s+это\s+делает)\s+", "", actions_raw, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\b(?:это\s+делает|то\s+это\s+делает|ты\s+делаешь)\s+", "", actions_raw, flags=re.IGNORECASE).strip()
     parts = re.split(r"\s*(?:;|,\s*(?:и|а\s+то|а\s+также|потом|затем)?|\s+(?:а\s+то|а\s+также|потом|затем)\s+|\s+и\s+)\s*", cleaned, flags=re.IGNORECASE)
     steps: list[dict] = []
     for p in parts:
-        cl = re.sub(r"^(?:то|а|чтобы|пусть)\s+", "", p.strip(" ,.!?")).strip()
-        if len(cl) >= 3:
-            steps.append({"kind": "command", "text": cl, "label": cl[:80]})
+        cl = re.sub(r"^(?:то|а|чтобы|пусть|ты)\s+", "", p.strip(" ,.!?")).strip()
+        if len(cl) < 3:
+            continue
+        m_say = re.match(r"^(?:скажи|ответь|произнеси)\s+[«\"']?(.+?)[»\"']?$", cl, re.IGNORECASE)
+        if m_say:
+            say_txt = m_say.group(1).strip(" «»\"'")
+            steps.append({"kind": "speak", "text": say_txt, "label": f"сказать: {say_txt[:40]}"})
+            continue
+        m_tg = re.match(r"^(?:напиши|отправь)\s+(?:в\s+)?(?:телеграм\w*|тг|tg)\s+[«\"']?(.+?)[»\"']?$", cl, re.IGNORECASE)
+        if m_tg:
+            tg_txt = m_tg.group(1).strip(" «»\"'")
+            steps.append({"kind": "telegram", "text": tg_txt, "label": f"TG: {tg_txt[:40]}"})
+            continue
+        m_del = re.match(r"^(?:подожди|пауза)\s+(\d+)\s*(?:сек\w*|с\b)", cl, re.IGNORECASE)
+        if m_del:
+            sec = max(1, min(60, int(m_del.group(1))))
+            steps.append({"kind": "delay", "seconds": sec, "label": f"пауза {sec} сек"})
+            continue
+        steps.append({"kind": "command", "text": cl, "label": cl[:80]})
     return steps
 
 
@@ -589,7 +605,10 @@ async def create_voice_routine(text: str, db: JarvisDB, scheduler: JarvisSchedul
         '  trigger={"entity_id":"switch.xxx","to_state":"off","after_hour":null,"before_hour":null}\n\n'
         "Массив steps (может быть от 1 до 6 шагов) — каждый шаг:\n"
         '- Прямой вызов HA (предпочитай, когда entity_id точно есть в списке выше): {"kind":"ha_service","domain":"light|switch|climate|media_player|cover|fan|script|scene","service":"turn_on|turn_off|set_temperature|volume_set","data":{"entity_id":"..."},"label":"кратко по-русски","fallback_text":"команда текстом"}\n'
-        '- Или текстовая команда Джарвису (для громкости колонки, погоды, радио, музыки, будильников, помодоро, напоминаний или если entity_id не найден): {"kind":"command","text":"команда на русском","label":"краткое описание"}\n'
+        '- Или текстовая команда Джарвису (для громкости колонки, погоды, радио, музыки, ночника, будильников, помодоро, напоминаний): {"kind":"command","text":"команда на русском","label":"краткое описание"}\n'
+        '- Или озвучить фразу пользователю: {"kind":"speak","text":"готовый текст ответа","label":"сказать фразу"}\n'
+        '- Или отправить сообщение в Telegram: {"kind":"telegram","text":"текст уведомления","label":"отправить в Telegram"}\n'
+        '- Или пауза: {"kind":"delay","seconds":5,"label":"пауза 5 сек"}\n'
         'Верни СТРОГО JSON:\n'
         '{"title":"Короткое название","trigger_type":"phrase|cron|state","trigger":{...},"steps":[...]}\n'
     )
@@ -676,12 +695,44 @@ async def create_voice_routine(text: str, db: JarvisDB, scheduler: JarvisSchedul
     return None
 
 
+async def _check_extra_conditions(conditions: list, scheduler: JarvisScheduler) -> bool:
+    """Verify additional AND conditions (state/time) for compound 'phrase AND state' routines."""
+    from datetime import datetime
+    now = datetime.now()
+    for cond in conditions:
+        if not isinstance(cond, dict):
+            continue
+        ctype = str(cond.get("type") or "").lower()
+        if ctype == "state":
+            eid = str(cond.get("entity_id") or "").strip()
+            want = str(cond.get("to_state") or cond.get("state") or "").strip().lower()
+            if not eid or not want:
+                continue
+            st_obj = await scheduler._ha_get(f"/api/states/{eid}") or {}
+            actual = str(st_obj.get("state") or "").strip().lower()
+            if actual != want:
+                return False
+        elif ctype == "time_range":
+            ah = cond.get("after_hour")
+            bh = cond.get("before_hour")
+            hr = now.hour
+            if ah is not None and bh is not None:
+                ok_hr = (hr >= int(ah) or hr < int(bh)) if int(ah) > int(bh) else (int(ah) <= hr < int(bh))
+                if not ok_hr:
+                    return False
+            elif ah is not None and hr < int(ah):
+                return False
+            elif bh is not None and hr >= int(bh):
+                return False
+    return True
+
+
 async def match_and_execute_phrase_routine(
     t_clean: str,
     db: JarvisDB,
     scheduler: JarvisScheduler,
 ) -> dict | None:
-    """Match an utterance against enabled phrase-triggered multi-step routines and execute it."""
+    """Match an utterance against enabled phrase-triggered (including compound AND) routines and execute it."""
     norm = _norm_phrase(t_clean)
     if not norm:
         return None
@@ -698,10 +749,23 @@ async def match_and_execute_phrase_routine(
             continue
         trig = rt.get("trigger") or {}
         phrases = [_norm_phrase(str(p)) for p in (trig.get("phrases") or []) if str(p).strip()]
+        extra_conds: list = []
+        raw_conds = trig.get("conditions")
+        if isinstance(raw_conds, list):
+            for c in raw_conds:
+                if isinstance(c, dict) and str(c.get("type") or "") == "phrase":
+                    for p in (c.get("phrases") or ([c["phrase"]] if c.get("phrase") else [])):
+                        np = _norm_phrase(str(p))
+                        if np and np not in phrases:
+                            phrases.append(np)
+                elif isinstance(c, dict):
+                    extra_conds.append(c)
         t_norm = _norm_phrase(rt.get("title") or "")
         if t_norm and t_norm not in phrases:
             phrases.append(t_norm)
         if any(p in cands for p in phrases if len(p) >= 2):
+            if extra_conds and not await _check_extra_conditions(extra_conds, scheduler):
+                continue
             db.set_setting(LAST_ROUTINE_SETTING, str(rt["id"]))
             res = await scheduler.execute_routine(rt)
             return {**res, "routine": rt}

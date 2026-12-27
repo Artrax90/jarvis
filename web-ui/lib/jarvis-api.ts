@@ -425,6 +425,16 @@ export type GuardState = {
   noise_db: number | null
 }
 
+export type RoutineStepItem = {
+  kind: 'command' | 'ha_service' | 'speak' | 'telegram' | 'delay' | string
+  text?: string
+  label?: string
+  seconds?: number
+  domain?: string
+  service?: string
+  data?: Record<string, unknown>
+}
+
 export type VoiceRoutineItem = {
   id: number
   title: string
@@ -432,9 +442,18 @@ export type VoiceRoutineItem = {
   trigger_json: string
   trigger?: Record<string, unknown>
   action_text: string
-  steps?: { kind: string; text?: string; label?: string }[]
+  steps?: RoutineStepItem[]
   enabled: number | boolean
   last_fired_key?: string
+}
+
+export type RoutineStructuredPayload = {
+  title: string
+  trigger_type: 'phrase' | 'cron' | 'state'
+  trigger_json: string
+  action_text?: string
+  steps: RoutineStepItem[]
+  enabled?: boolean
 }
 
 export const controlMedia = (action: string, volume_pct?: number) =>
@@ -470,6 +489,18 @@ export const createRoutine = (text: string) =>
     body: JSON.stringify({ text }),
   })
 
+export const createRoutineStructured = (payload: RoutineStructuredPayload) =>
+  apiJson<{ ok: boolean; routine?: VoiceRoutineItem; error?: string; routines?: VoiceRoutineItem[] }>('/api/routines', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const updateRoutine = (id: number, payload: RoutineStructuredPayload) =>
+  apiJson<{ ok: boolean; routine?: VoiceRoutineItem; error?: string; routines?: VoiceRoutineItem[] }>(`/api/routines/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+
 export const toggleRoutine = (id: number) =>
   apiJson<{ ok: boolean; routines?: VoiceRoutineItem[] }>(`/api/routines/${id}/toggle`, { method: 'POST' })
 
@@ -478,6 +509,26 @@ export const runRoutine = (id: number) =>
 
 export const deleteRoutine = (id: number) =>
   apiJson<{ ok: boolean; routines?: VoiceRoutineItem[] }>(`/api/routines/${id}`, { method: 'DELETE' })
+
+export type HaAutomationEntity = {
+  entity_id: string
+  domain: string
+  name: string
+  state: string
+  unit?: string
+}
+
+export const getHaEntities = () =>
+  apiJson<{ ok: boolean; count?: number; entities: HaAutomationEntity[]; error?: string }>('/api/ha/entities')
+
+export const getDisplayBrightness = () =>
+  apiJson<{ ok: boolean; value: number }>('/api/display_brightness')
+
+export const setDisplayBrightness = (value: number) =>
+  apiJson<{ ok: boolean; value: number }>('/api/display_brightness', {
+    method: 'POST',
+    body: JSON.stringify({ value }),
+  })
 
 export type HaInspectionResult = {
   ok: boolean

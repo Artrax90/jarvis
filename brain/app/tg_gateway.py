@@ -208,19 +208,31 @@ class JarvisTelegramGateway:
             })
             return
 
-        if low == "/routines":
-            rts = self.db.list_routines()
-            if not rts:
+        if low in ("/routines", "автоматизации", "сценарии", "рутины"):
+            await self._send_routines_menu(session, tok, chat_id)
+            return
+
+        if low.startswith("/routine "):
+            arg_rt = t[9:].strip()
+            if arg_rt.lower().startswith(("add ", "добавь ")):
+                rule_txt = arg_rt.split(" ", 1)[1].strip()
+            else:
+                rule_txt = arg_rt
+            from .features_ext import create_voice_routine
+
+            res_rt = await create_voice_routine(rule_txt, self.db, self.scheduler)
+            if res_rt:
+                await self._tg_api(session, tok, "sendMessage", {"chat_id": chat_id, "text": f"✅ {res_rt['speech']}"})
+                await self._send_routines_menu(session, tok, chat_id)
+            else:
                 await self._tg_api(session, tok, "sendMessage", {
                     "chat_id": chat_id,
-                    "text": "Голосовых сценариев пока нет. Пример: «Каждый будний день в 08:30 включи радио».",
+                    "text": (
+                        "Не удалось распознать правило. Примеры:\n"
+                        "• /routine если я сказал «пора спать», то выключи свет и включи ночник на 20 минут\n"
+                        "• /routine каждый будний день в 08:30 включи радио"
+                    ),
                 })
-                return
-            lines = ["⚡ Голосовые сценарии:"]
-            for rt in rts:
-                st = "✅" if rt["enabled"] else "⏸"
-                lines.append(f"{st} {rt['title']} → {rt['action_text']}")
-            await self._tg_api(session, tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)})
             return
 
         if low.startswith("/calendar"):
@@ -607,6 +619,47 @@ class JarvisTelegramGateway:
             "reply_markup": self._quick_keyboard(),
         })
 
+    async def _send_routines_menu(self, session: aiohttp.ClientSession, tok: str, chat_id: str) -> None:
+        rts = self.db.list_routines()
+        if not rts:
+            await self._tg_api(session, tok, "sendMessage", {
+                "chat_id": chat_id,
+                "text": (
+                    "⚡ Автоматизаций пока нет.\n\n"
+                    "Создайте прямо здесь обычной фразой:\n"
+                    "• «если я сказал «пора спать», то выключи свет, включи ночник на 20 минут и скажи спокойной ночи»\n"
+                    "• «каждый будний день в 08:30 включи радио»\n"
+                    "Или в веб-интерфейсе на вкладке «Автоматизации»."
+                ),
+            })
+            return
+        lines = ["⚡ Автоматизации и сценарии:"]
+        kb = []
+        for rt in rts[:12]:
+            st = "✅" if rt["enabled"] else "⏸"
+            ttype = rt.get("trigger_type") or "phrase"
+            trig = rt.get("trigger") or {}
+            if ttype == "phrase":
+                ph_list = trig.get("phrases") or []
+                t_info = f"фраза «{ph_list[0]}»" if ph_list else "фраза"
+            elif ttype == "cron":
+                t_info = f"в {trig.get('hhmm', '--:--')}"
+            else:
+                t_info = f"{trig.get('entity_id', 'датчик')} → {trig.get('to_state', 'off')}"
+            n_steps = len(rt.get("steps") or []) or 1
+            lines.append(f"{st} #{rt['id']} {rt['title']} ({t_info}, {n_steps} ш.)\n   → {rt['action_text']}")
+            kb.append([
+                {"text": f"▶️ #{rt['id']}", "callback_data": f"j:rt_run:{rt['id']}"},
+                {"text": "⏸ Выкл" if rt["enabled"] else "▶️ Вкл", "callback_data": f"j:rt_tog:{rt['id']}"},
+                {"text": "🗑", "callback_data": f"j:rt_del:{rt['id']}"},
+            ])
+        lines.append("\nДобавить: просто напишите «если я сказал X, то Y» или /routine <текст>")
+        await self._tg_api(session, tok, "sendMessage", {
+            "chat_id": chat_id,
+            "text": "\n".join(lines),
+            "reply_markup": {"inline_keyboard": kb},
+        })
+
     async def _handle_callback(self, session: aiohttp.ClientSession, tok: str, cb: dict) -> None:
         cid = str((cb.get("message") or {}).get("chat", {}).get("id") or "")
         _, allowed_cid = self.scheduler.get_telegram_credentials()
@@ -649,6 +702,36 @@ class JarvisTelegramGateway:
                     "reply_markup": self._quick_keyboard(),
                 })
             return
+        if data.startswith("j:rt_run:"):
+            rid_s = data.split("j:rt_run:", 1)[1].strip()
+            if rid_s.isdigit():
+                rt = self.db.get_routine(int(rid_s))
+                if rt:
+                    await self._tg_api(session, tok, "sendChatAction", {"chat_id": cid, "action": "typing"})
+                    res = await self.scheduler.execute_routine(rt)
+                    await self._tg_api(session, tok, "sendMessage", {"chat_id": cid, "text": f"▶️ {res.get('speech', 'Выполнено.')}"})
+            return
+
+        if data.startswith("j:rt_tog:"):
+            rid_s = data.split("j:rt_tog:", 1)[1].strip()
+            if rid_s.isdigit():
+                rt = self.db.toggle_routine(int(rid_s))
+                if rt:
+                    await self._send_routines_menu(session, tok, cid)
+            return
+
+        if data.startswith("j:rt_del:"):
+            rid_s = data.split("j:rt_del:", 1)[1].strip()
+            if rid_s.isdigit():
+                ok_d = self.db.delete_routine(int(rid_s))
+                await self._tg_api(session, tok, "sendMessage", {
+                    "chat_id": cid,
+                    "text": f"🗑 Автоматизация #{rid_s} удалена." if ok_d else "Не найдена.",
+                })
+                if ok_d:
+                    await self._send_routines_menu(session, tok, cid)
+            return
+
         if data.startswith("j:srv:"):
             sid = data.split("j:srv:", 1)[1].strip()
             srv = self.db.get_managed_server_with_secret(sid)
