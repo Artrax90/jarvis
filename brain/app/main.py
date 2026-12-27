@@ -3832,6 +3832,9 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             req.raw_text or req.text,
             sp_role=sp_role,
             from_speaker=(req.source == "speaker"),
+            satellite_entity=sat,
+            device_id=req.device_id,
+            db=db,
         )
         if _prod_res is not None:
             _pr_route = str(_prod_res.get("route") or "prod_ha")

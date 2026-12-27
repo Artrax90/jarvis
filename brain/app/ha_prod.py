@@ -191,10 +191,49 @@ class ProdHAClient:
         self._states_ts: float = 0.0
         self._meta_ts: float = 0.0
         self._entity_area: dict[str, str] = {}
+        self._device_area: dict[str, str] = {}
         self._entity_aliases: dict[str, list[str]] = {}
+        self._satellite_area: dict[str, str] = {}
         self._areas: dict[str, str] = {}
         self._last_light_eid: str | None = None
         self._last_light_ts: float = 0.0
+        self._default_area: str = os.environ.get("HA_DEFAULT_ROOM", "Спальня").strip() or "Спальня"
+        # Extra mapping for satellites living outside prod HA (e.g. test ESP32-S3 on .144)
+        self._static_sat_area: dict[str, str] = {
+            "assist_satellite.dzharvis_kolonka_test_assist_satellite": self._default_area,
+        }
+        try:
+            extra_map = json.loads(os.environ.get("SATELLITE_ROOM_MAP", "") or "{}")
+            if isinstance(extra_map, dict):
+                self._static_sat_area.update({str(k).strip(): str(v).strip() for k, v in extra_map.items() if k and v})
+        except Exception:
+            pass
+
+    def resolve_room(self, satellite_entity: str | None = None, device_id: str | None = None, db: Any = None) -> str:
+        """Resolve which HA area a voice satellite belongs to (DB override -> prod HA registry -> static fallback)."""
+        sat = str(satellite_entity or "").strip()
+        dev = str(device_id or "").strip()
+        if db is not None and (sat or dev):
+            try:
+                raw = db.get_setting("satellite_room_map", "")
+                if raw:
+                    m = json.loads(raw)
+                    if isinstance(m, dict):
+                        if sat and m.get(sat):
+                            return str(m[sat]).strip()
+                        if dev and m.get(dev):
+                            return str(m[dev]).strip()
+            except Exception:
+                pass
+        if dev and dev in self._device_area:
+            return self._device_area[dev]
+        if sat and sat in self._satellite_area:
+            return self._satellite_area[sat]
+        if sat and sat in self._static_sat_area:
+            return self._static_sat_area[sat]
+        if not sat and not dev:
+            return ""
+        return self._default_area
 
     @property
     def enabled(self) -> bool:
@@ -302,6 +341,7 @@ class ProdHAClient:
                 dev_area = {d["id"]: d.get("area_id") for d in devs_r if d.get("id") and d.get("area_id")}
                 ent_area: dict[str, str] = {}
                 ent_aliases: dict[str, list[str]] = {}
+                sat_area: dict[str, str] = {}
                 for e in ents_r:
                     eid = str(e.get("entity_id") or "")
                     if not eid:
@@ -309,12 +349,16 @@ class ProdHAClient:
                     aid = e.get("area_id") or dev_area.get(e.get("device_id") or "")
                     if aid and aid in areas:
                         ent_area[eid] = areas[aid]
+                        if eid.startswith("assist_satellite."):
+                            sat_area[eid] = areas[aid]
                     al = [str(x).strip() for x in (e.get("aliases") or []) if str(x).strip()]
                     if al:
                         ent_aliases[eid] = al
                 self._areas = areas
+                self._device_area = {did: areas[aid] for did, aid in dev_area.items() if aid in areas}
                 self._entity_area = ent_area
                 self._entity_aliases = ent_aliases
+                self._satellite_area = sat_area
         except Exception as e:
             _LOGGER.debug("Prod HA metadata refresh failed: %s", e)
 
@@ -378,7 +422,15 @@ class ProdHAClient:
                 best = key
         return best[2] if best else None
 
-    async def handle_command(self, text: str, sp_role: str = "owner", from_speaker: bool = True) -> dict | None:
+    async def handle_command(
+        self,
+        text: str,
+        sp_role: str = "owner",
+        from_speaker: bool = True,
+        satellite_entity: str | None = None,
+        device_id: str | None = None,
+        db: Any = None,
+    ) -> dict | None:
         """Handle smart-home queries & controls against prod HA.
 
         Returns None if not a smart-home command, else dict:
@@ -608,10 +660,34 @@ class ProdHAClient:
                     svc = "turn_on" if is_on else ("turn_off" if is_off else "toggle")
                     ok = await self.call_service("light", svc, {"entity_id": online})
                     return {"handled": True, "speech": f"{'Включил' if svc=='turn_on' else 'Выключил'} свет ({matched_area})." if ok else "Не удалось переключить свет.", "route": "prod_ha_area", "fx": ("on" if svc == "turn_on" else "off") if ok else None}
-            # Simple "включи свет" / "выключи свет" -> Xiaomi Philips Smart LED Ball (main live bulb)
+            # Simple "включи свет" / "выключи свет" -> ALL online lights in the speaking satellite's room!
             if re.fullmatch(r"(?:джарвис\s+|пожалуйста\s+)?(?:включи|выключи|потуши|погаси|зажги|переключи)\s+свет(?:\s+пожалуйста)?", low):
+                sat_room = self.resolve_room(
+                    satellite_entity if from_speaker else None,
+                    device_id=device_id,
+                    db=db,
+                )
+                if sat_room:
+                    room_lights = [
+                        s for s in states
+                        if s["entity_id"].startswith("light.")
+                        and s["entity_id"] not in _BLOCKED_IN_BULK
+                        and self._entity_area.get(s["entity_id"]) == sat_room
+                    ]
+                    room_online = [s["entity_id"] for s in room_lights if s.get("state") not in ("unavailable", "unknown")]
+                    if room_lights and not room_online:
+                        return {"handled": True, "speech": f"В зоне «{sat_room}» все лампы сейчас не в сети.", "route": "prod_ha_unavail", "fx": None}
+                    if room_online:
+                        svc = "turn_on" if is_on else ("turn_off" if is_off else "toggle")
+                        ok = await self.call_service("light", svc, {"entity_id": room_online})
+                        return {
+                            "handled": True,
+                            "speech": f"{'Включил' if svc=='turn_on' else 'Выключил'} весь свет ({sat_room}, {len(room_online)})." if ok else f"Не удалось переключить свет ({sat_room}).",
+                            "route": "prod_ha_area",
+                            "fx": ("on" if svc == "turn_on" else "off") if ok else None,
+                        }
                 target_eid = "light.xiaomi_philips_smart_led_ball"
-                target_label = "лампу Xiaomi Philips"
+                target_label = "лампу шар Филипс"
 
         # Dynamic fuzzy match across ALL non-blocked entities (picks up newly added devices automatically!)
         if target_eid is None:
