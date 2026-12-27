@@ -100,7 +100,8 @@ _ENTITY_SYNONYMS: list[tuple[str, str, str]] = [
     (r"\b(?:индикатор\w*(?:\s+шлюз\w*)?|подсветк\w*\s+шлюз\w*|ламп\w*\s+шлюз\w*)\b", "light.lumi_mgl03_09bc_indicator_light", "индикатор шлюза"),
     (r"\b(?:wled|влед|дабл[\s-]?ю[\s-]?лед|светодиод\w*\s+подсветк\w*|светодиодк\w*)\b", "light.wled", "подсветку WLED"),
     (r"\b(?:лент\w*|yeelight|илайт|йелайт|подсветк\w*)\b", "light.yeelight_stripe_0x0000000012a85e99", "ленту Yeelight"),
-    (r"\b(?:филипс\w*|филлипс\w*|philips|ламп\w*\s+шар|умн\w*\s+ламп\w*|шар)\b", "light.xiaomi_philips_smart_led_ball", "лампу Xiaomi Philips"),
+    (r"\b(?:филипс\w*|филлипс\w*|philips|ламп\w*\s+шар|умн\w*\s+ламп\w*|шар(?:ик)?)\b", "light.xiaomi_philips_smart_led_ball", "лампу шар Филипс"),
+    (r"\b(?:потолочн\w*\s+ламп\w*|ламп\w*\s+в\s+спальн\w*|lamp)\b", "light.philips_ceiling_d35f_light", "потолочную лампу"),
     (r"\b(?:туалет\w*)\b", "__AREA_TOILET_LIGHT__", "свет в туалете"),
     (r"\b(?:arwen|арвен|люстр\w*)\b", "light.yeelink_ceilc_8420_switch_status", "люстру Arwen"),
     (r"\b(?:кондиционер\w*|конде[йяю])\b", "switch.konditsioner", "кондиционер"),
@@ -110,6 +111,7 @@ _ENTITY_SYNONYMS: list[tuple[str, str, str]] = [
     (r"\b(?:увлажнител\w*)\b", "humidifier.zhimi_ca4_4276_humidifier", "увлажнитель"),
     (r"\b(?:валер\w*|пылесос\w*|робот[\s-]?пылесос\w*)\b", "vacuum.ijai_v19_b227_robot_cleaner", "робот-пылесос Валера"),
     (r"\b(?:телевизор\w*|тв|самсунг\w*|samsung)\b", "media_player.spalnia_samsung_tv", "телевизор Samsung"),
+    (r"\b(?:ламп\w*)\b", "__MAIN_LAMP__", "лампу"),
 ]
 
 
@@ -141,9 +143,11 @@ def _is_blocked(entity_id: str) -> bool:
 def _friendly_ru(st: dict) -> str:
     eid = str(st.get("entity_id") or "")
     overrides = {
-        "light.xiaomi_philips_smart_led_ball": "лампа Xiaomi Philips",
+        "light.xiaomi_philips_smart_led_ball": "лампа шар Филипс",
+        "light.philips_ceiling_d35f_light": "потолочная лампа",
         "light.klaviatura": "клавиатура",
         "light.yeelight_stripe_0x0000000012a85e99": "лента Yeelight",
+        "light.yeelink_strip2_f754_light": "лента Yeelight Plus",
         "light.wled": "подсветка WLED",
         "light.lumi_mgl03_09bc_indicator_light": "индикатор шлюза",
         "switch.konditsioner": "кондиционер",
@@ -517,6 +521,22 @@ class ProdHAClient:
                 target_label = lbl
                 break
 
+        # Special: generic "лампа/лампу" -> prefer exact online "lamp" (ceiling), or whichever of the 2 Philips lamps matches requested state
+        if target_eid == "__MAIN_LAMP__":
+            cands = ["light.philips_ceiling_d35f_light", "light.xiaomi_philips_smart_led_ball"]
+            online = [e for e in cands if self._states_by_id.get(e, {}).get("state") not in ("unavailable", "unknown", None)]
+            if not online:
+                return {"handled": True, "speech": "Обе лампы сейчас не в сети в боевом Home Assistant.", "route": "prod_ha_unavail", "fx": None}
+            if is_off:
+                on_now = [e for e in online if self._states_by_id.get(e, {}).get("state") == "on"]
+                target_eid = on_now[0] if len(on_now) == 1 else (online[0] if on_now else online[0])
+            elif is_on:
+                off_now = [e for e in online if self._states_by_id.get(e, {}).get("state") == "off"]
+                target_eid = off_now[0] if len(off_now) == 1 else online[0]
+            else:
+                target_eid = online[0]
+            target_label = _friendly_ru(self._states_by_id[target_eid])
+
         # Special: gradient WLED script
         if target_eid == "__GRADIENT_SCRIPT__":
             sc = "gradient_wled_on" if (is_on or not is_off) else "gradient_wled_off"
@@ -579,9 +599,11 @@ class ProdHAClient:
             return {"handled": True, "speech": "Этим системным переключателем я не управляю голосом в целях безопасности.", "route": "prod_ha_blocked", "fx": None}
 
         _acc_overrides = {
-            "light.xiaomi_philips_smart_led_ball": "лампу Xiaomi Philips",
+            "light.xiaomi_philips_smart_led_ball": "лампу шар Филипс",
+            "light.philips_ceiling_d35f_light": "потолочную лампу",
             "light.klaviatura": "подсветку клавиатуры",
             "light.yeelight_stripe_0x0000000012a85e99": "ленту Yeelight",
+            "light.yeelink_strip2_f754_light": "ленту Yeelight Plus",
             "light.wled": "подсветку WLED",
             "light.lumi_mgl03_09bc_indicator_light": "индикатор шлюза",
             "switch.tv_plug": "розетку телевизора",
