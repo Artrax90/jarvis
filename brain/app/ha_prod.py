@@ -430,6 +430,7 @@ class ProdHAClient:
         satellite_entity: str | None = None,
         device_id: str | None = None,
         db: Any = None,
+        _in_compound: bool = False,
     ) -> dict | None:
         """Handle smart-home queries & controls against prod HA.
 
@@ -442,6 +443,7 @@ class ProdHAClient:
         low = _norm(raw.strip(" .!?"))
         if not low:
             return None
+        low = re.sub(r"^(?:джарвис|джалис|джервис|джарис|jarvis|пожалуйста)[\s,]+", "", low).strip()
 
         # Never intercept negative commands like "не включай свет"
         if re.search(r"\b(?:не\s+(?:включ|выключ|зажиг|гаси|туши|открыв|закрыв|запуск)|прекрати\s+|перестань\s+)\b", low):
@@ -453,6 +455,49 @@ class ProdHAClient:
         # Skip pure tech/server/DevOps questions or non-home homonyms
         if re.search(r"\b(?:контейнер\w*|докер\w*|docker|сервер\w*|nginx|grafana|proxmox|ssh|git|бэкап\w*|навык\w*|скилл\w*|режим\s+(?:кино|фокус|тишин|гост|ночн|самоуничтож)|экран\w*\s+колонк|диспле\w*|громкост\w*\s+колонк|громкост\w*\s+джарвис|что\s+значит|что\s+такое|сколько\s+стоит|почему|зачем)\b", low):
             return None
+
+        # Compound multi-device commands: "выключи потолок и подсветку", "включи потолок, лампу и клавиатуру"
+        if not _in_compound and ("," in low or re.search(r"\s+(?:и|а\s+также|потом|затем)\s+", low)):
+            _VERB_RE = re.compile(r"^(включи|выключи|отключи|потуши|погаси|зажги|подруби|вруби|выруби|переключи|открой|закрой)\b")
+            raw_parts = [p.strip(" ,.") for p in re.split(r"\s*(?:,|\s+(?:и|а\s+также|потом|затем))\s*", low) if p.strip(" ,.")]
+            if 2 <= len(raw_parts) <= 5:
+                m_lead = _VERB_RE.match(raw_parts[0])
+                if m_lead:
+                    lead_verb = m_lead.group(1)
+                    norm_parts = []
+                    for i, pt in enumerate(raw_parts):
+                        if i > 0 and not _VERB_RE.match(pt):
+                            norm_parts.append(f"{lead_verb} {pt}")
+                        else:
+                            norm_parts.append(pt)
+                    # Only execute as compound if every part matches a real prod HA action/entity (check via dry resolution first? no: guard on simple target presence!)
+                    def _looks_ha_part(p_txt: str) -> bool:
+                        if re.search(r"\b(?:таймер|будильник|напомн|музык|радио|песн|трек|погод|новост|факт|анекдот|сказк|истор)\w*\b", p_txt):
+                            return False
+                        return any(re.search(pat, p_txt) for pat, _, _ in _ENTITY_SYNONYMS) or bool(re.search(r"\b(?:вес[ьт]\s+свет|свет(?:\s+в\s+\S+)?)\b", p_txt))
+                    if all(_looks_ha_part(np_) for np_ in norm_parts):
+                        results = []
+                        for np_ in norm_parts:
+                            rr = await self.handle_command(
+                                np_,
+                                sp_role=sp_role,
+                                from_speaker=from_speaker,
+                                satellite_entity=satellite_entity,
+                                device_id=device_id,
+                                db=db,
+                                _in_compound=True,
+                            )
+                            if rr is not None:
+                                results.append(rr)
+                        if len(results) >= 2:
+                            fxs = {r.get("fx") for r in results}
+                            eff_fx = next(iter(fxs)) if (len(fxs) == 1 and next(iter(fxs)) in ("on", "off")) else None
+                            return {
+                                "handled": True,
+                                "speech": " ".join(r["speech"] for r in results if r.get("speech")),
+                                "route": "prod_ha_ctrl" if eff_fx else "prod_ha_compound",
+                                "fx": eff_fx,
+                            }
 
         # --- 1. STATUS / READ-ONLY QUERIES ---
         # "какой свет сейчас включён?", "что сейчас горит?", "включён ли свет?"
