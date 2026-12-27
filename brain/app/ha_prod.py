@@ -98,10 +98,12 @@ _ENTITY_SYNONYMS: list[tuple[str, str, str]] = [
     (r"\b(?:градиент\w*)\b", "__GRADIENT_SCRIPT__", "градиент WLED"),
     (r"\b(?:ночник\w*)\b", "switch.wled_nightlight", "ночник WLED"),
     (r"\b(?:индикатор\w*(?:\s+шлюз\w*)?|подсветк\w*\s+шлюз\w*|ламп\w*\s+шлюз\w*)\b", "light.lumi_mgl03_09bc_indicator_light", "индикатор шлюза"),
-    (r"\b(?:лент\w*|yeelight|илайт|йелайт|подсветк\w*)\b", "light.yeelight_stripe_0x0000000012a85e99", "ленту Yeelight"),
+    (r"\b(?:yeelight\s+plus|yeelink\s+strip\w*|лент\w*\s+(?:plus|плюс)|плюс\s+лент\w*)\b", "light.yeelink_strip2_f754_light", "ленту Yeelight Plus"),
     (r"\b(?:филипс\w*|филлипс\w*|philips|ламп\w*\s+шар|умн\w*\s+ламп\w*|шар(?:ик)?)\b", "light.xiaomi_philips_smart_led_ball", "лампу шар Филипс"),
     (r"\b(?:потолочн\w*\s+ламп\w*|lamp)\b", "light.philips_ceiling_d35f_light", "лампу"),
-    (r"\b(?:потол(?:ок|к)\w*|потолочн\w*(?:\s+(?:свет\w*|подсветк\w*|лент\w*))?|wled|влед|дабл[\s-]?ю[\s-]?лед|w[\s-]?led|w[\s-]?red|в[\s-]?ред|вэ[\s-]?лед|дубль[\s-]?ве[\s-]?лед|светодиод\w*\s+подсветк\w*|светодиодк\w*)\b", "light.wled", "потолок"),
+    (r"\b(?:потол(?:ок|к)\w*|потолочн\w*(?:\s+(?:свет\w*|подсветк\w*|лент\w*))?|wled|влед|дабл[\s-]?ю[\s-]?лед|w[\s-]?led|w[\s-]?red|в[\s-]?ред|вэ[\s-]?лед|дубль[\s-]?ве[\s-]?лед|светодиод\w*(?:\s+подсветк\w*)?|светодиодк\w*)\b", "light.wled", "потолок"),
+    (r"\b(?:лент\w*|yeelight|илайт|йелайт|подсветк\w*)\b", "light.yeelight_stripe_0x0000000012a85e99", "ленту Yeelight"),
+    (r"\b(?:(?:медиа)?плеер\w*\s+в\s+зале)\b", "media_player.zal", "медиаплеер в зале"),
     (r"\b(?:туалет\w*)\b", "__AREA_TOILET_LIGHT__", "свет в туалете"),
     (r"\b(?:arwen|арвен|люстр\w*)\b", "light.yeelink_ceilc_8420_switch_status", "люстру Arwen"),
     (r"\b(?:кондиционер\w*|конде[йяю])\b", "switch.konditsioner", "кондиционер"),
@@ -445,15 +447,15 @@ class ProdHAClient:
             return None
         low = re.sub(r"^(?:джарвис|джалис|джервис|джарис|jarvis|пожалуйста)[\s,]+", "", low).strip()
 
-        # Never intercept negative commands like "не включай свет"
-        if re.search(r"\b(?:не\s+(?:включ|выключ|зажиг|гаси|туши|открыв|закрыв|запуск)|прекрати\s+|перестань\s+)\b", low):
+        # Never intercept negative commands like "не включай свет", "не выключай потолок"
+        if re.search(r"\b(?:не\s+(?:включ|выключ|отключ|зажиг|гаси|туши|открыв|закрыв|запуск)\w*|прекрати\s+|перестань\s+)\b", low):
             return None
         # Never intercept reminders/scheduled commands ("напомни включить свет", "выключи свет через 10 минут")
         if re.search(r"\b(?:напомн\w*|будильник\w*|через\s+\d+|в\s+\d{1,2}:\d{2}|завтра|каждый\s+день|если\s+я\s+скажу)\b", low):
             return None
 
-        # Skip pure tech/server/DevOps questions or non-home homonyms
-        if re.search(r"\b(?:контейнер\w*|докер\w*|docker|сервер\w*|nginx|grafana|proxmox|ssh|git|бэкап\w*|навык\w*|скилл\w*|режим\s+(?:кино|фокус|тишин|гост|ночн|самоуничтож)|экран\w*\s+колонк|диспле\w*|громкост\w*\s+колонк|громкост\w*\s+джарвис|что\s+значит|что\s+такое|сколько\s+стоит|почему|зачем)\b", low):
+        # Skip pure tech/server/DevOps/advisory questions or non-home homonyms
+        if re.search(r"\b(?:контейнер\w*|докер\w*|docker|сервер\w*|nginx|grafana|proxmox|ssh|git|бэкап\w*|навык\w*|скилл\w*|режим\s+(?:кино|фокус|тишин|гост|ночн|самоуничтож)|экран\w*\s+колонк|диспле\w*|громкост\w*\s+колонк|громкост\w*\s+джарвис|что\s+значит|что\s+такое|сколько\s+стоит|почему|зачем|как\s+(?:выбрать|подобрать|сделать\s+своими|купить|подключить|настроить)|какую\s+лучше|совет\s+по)\b", low):
             return None
 
         # Compound multi-device commands: "выключи потолок и подсветку", "включи потолок, лампу и клавиатуру"
@@ -535,7 +537,7 @@ class ProdHAClient:
             return {"handled": True, "speech": f"Сейчас работают: {', '.join(active)}.", "route": "prod_ha_status", "fx": None}
 
         # Vacuum status
-        if re.search(r"\b(?:где\s+(?:валер|пылесос)|статус\s+(?:валер|пылесос)|что\s+(?:делает|с)\s+(?:валер|пылесос)|заряд\s+(?:валер|пылесос))\b", low):
+        if re.search(r"\b(?:где\s+(?:валер\w*|пылесос\w*)|статус\s+(?:валер\w*|пылесос\w*)|что\s+(?:делает|с)\s+(?:валер\w*|пылесос\w*)|заряд\s+(?:валер\w*|пылесос\w*))\b", low):
             await self.get_states()
             vac = self._states_by_id.get("vacuum.ijai_v19_b227_robot_cleaner")
             if not vac:
@@ -546,7 +548,7 @@ class ProdHAClient:
             return {"handled": True, "speech": f"Пылесос Валера сейчас {st_ru}{bat_s}.", "route": "prod_ha_status", "fx": None}
 
         # --- 2. VACUUM COMMANDS ---
-        if re.search(r"\b(?:валер\w*|пылесос\w*|уборк\w*)\b", low) and re.search(r"\b(?:запуст\w*|начн\w*|включ\w*|пропылесос\w*|уберись|на\s+баз\w*|домой|стоп|останов\w*|пауз\w*|хватит|верни)\b", low):
+        if (re.search(r"\b(?:валер\w*|пылесос\w*|уборк\w*)\b", low) and re.search(r"\b(?:запуст\w*|начн\w*|включ\w*|пропылесос\w*|уберись|на\s+баз\w*|домой|стоп|останов\w*|пауз\w*|хватит|верни)\b", low)) or re.search(r"\bпропылесос\w*\b", low):
             if sp_role == "guest":
                 return {"handled": True, "speech": "Управлять пылесосом может только владелец.", "route": "prod_ha_rbac", "fx": None}
             vac_eid = "vacuum.ijai_v19_b227_robot_cleaner"
@@ -564,11 +566,13 @@ class ProdHAClient:
 
         # --- 3. ACTION VERB DETECTION ---
         is_on = bool(re.search(r"\b(?:включ\w*|зажг\w*|зажги|подруб\w*|вруб\w*|откро[йю]|подсвет\w*\s+вкл)\b", low))
-        is_off = bool(re.search(r"\b(?:выключ\w*|отключ\w*|потуш\w*|погас\w*|гаси|туши|закро[йю]|выруб\w*)\b", low))
-        is_toggle = bool(re.search(r"\bпереключ\w*\b", low))
+        is_off = bool(re.search(r"\b(?:выключ\w*|отключ\w*|потуш\w*|погас\w*|гаси|туши|закро[йю]|выруб\w*|убер[иь]\s+(?:свет|ламп\w*|потол(?:ок|к)\w*|подсветк\w*))\b", low))
+        is_toggle = bool(re.search(r"\b(?:переключ\w*|щ[её]лкн\w*|дерн\w*)\b", low))
 
         # Brightness / Color / Color-temp (warm/cold/neutral/kelvin) adjustments
         bri_m = re.search(r"\bяркость\b.*?\b(\d{1,3})\s*(?:%|процент\w*)?", low) or re.search(r"\bна\s+(\d{1,3})\s*(?:%|процент\w*)", low)
+        wants_max = bool(re.search(r"\bна\s+(?:максимум|полную|полный|сотку)\b", low))
+        wants_min = bool(re.search(r"\bна\s+(?:минимум|минималку)\b", low))
         wants_brighter = bool(re.search(r"\b(?:поярче|ярче|прибав\w*\s+яркость|увелич\w*\s+яркость)\b", low))
         wants_dimmer = bool(re.search(r"\b(?:потусклее|потемнее|тусклее|темнее|убав\w*\s+яркость|уменьш\w*\s+яркость)\b", low))
         color_hit = next((val for stem, val in _COLOR_RGB_MAP.items() if re.search(rf"\b{stem}[а-я]*\b", low)), None)
@@ -597,6 +601,8 @@ class ProdHAClient:
 
         wants_light_adj = bool(
             bri_m
+            or wants_max
+            or wants_min
             or wants_brighter
             or wants_dimmer
             or target_kelvin is not None
@@ -707,8 +713,8 @@ class ProdHAClient:
                     svc = "turn_on" if is_on else ("turn_off" if is_off else "toggle")
                     ok = await self.call_service("light", svc, {"entity_id": online})
                     return {"handled": True, "speech": f"{'Включил' if svc=='turn_on' else 'Выключил'} свет ({matched_area})." if ok else "Не удалось переключить свет.", "route": "prod_ha_area", "fx": ("on" if svc == "turn_on" else "off") if ok else None}
-            # Simple "включи свет" / "выключи свет" -> ALL online lights in the speaking satellite's room!
-            if re.fullmatch(r"(?:джарвис\s+|пожалуйста\s+)?(?:включи|выключи|потуши|погаси|зажги|переключи)\s+свет(?:\s+пожалуйста)?", low):
+            # Simple "включи свет" / "выключи свет" / "убери свет" -> ALL online lights in the speaking satellite's room!
+            if re.fullmatch(r"(?:джарвис\s+|пожалуйста\s+)?(?:включи|выключи|потуши|погаси|гаси|туши|зажги|переключи|убери)\s+свет(?:\s+пожалуйста)?", low):
                 sat_room = self.resolve_room(
                     satellite_entity if from_speaker else None,
                     device_id=device_id,
@@ -790,6 +796,12 @@ class ProdHAClient:
                 pct = max(1, min(100, int(bri_m.group(1))))
                 payload["brightness_pct"] = pct
                 desc_parts.append(f"яркость {pct}%")
+            elif wants_max:
+                payload["brightness_pct"] = 100
+                desc_parts.append("яркость 100%")
+            elif wants_min:
+                payload["brightness_pct"] = 5
+                desc_parts.append("яркость 5%")
             elif wants_brighter or wants_dimmer:
                 cur_bri = int((attrs.get("brightness") or 128))
                 cur_pct = round(cur_bri * 100 / 255)
