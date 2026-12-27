@@ -169,4 +169,52 @@ def build_live_router(db, scheduler) -> APIRouter:
         out.sort(key=lambda x: (x["domain"], x["name"].lower()))
         return {"ok": True, "count": len(out), "entities": out}
 
+    # --- Parts & Electronics Inventory ---
+    @router.get("/api/inventory")
+    def api_list_inventory(status: str = "", q: str = "") -> dict:
+        items = db.list_parts(status=status, q=q)
+        return {"ok": True, "count": len(items), "items": items}
+
+    @router.post("/api/inventory")
+    def api_add_inventory(payload: dict) -> dict:
+        name = str(payload.get("name") or "").strip()
+        if len(name) < 2:
+            return {"ok": False, "error": "Укажите название детали"}
+        item = db.add_part(
+            name=name,
+            category=str(payload.get("category") or "электроника"),
+            qty=int(payload.get("qty") or 1),
+            location=str(payload.get("location") or ""),
+            status=str(payload.get("status") or "stock"),
+            notes=str(payload.get("notes") or ""),
+        )
+        return {"ok": True, "item": item, "items": db.list_parts()}
+
+    @router.put("/api/inventory/{pid}")
+    def api_update_inventory(pid: int, payload: dict) -> dict:
+        item = db.update_part(
+            pid,
+            name=payload.get("name"),
+            category=payload.get("category"),
+            qty=payload.get("qty"),
+            location=payload.get("location"),
+            status=payload.get("status"),
+            notes=payload.get("notes"),
+        )
+        if not item:
+            return JSONResponse({"ok": False, "error": "Позиция не найдена"}, status_code=404)
+        return {"ok": True, "item": item, "items": db.list_parts()}
+
+    @router.post("/api/inventory/{pid}/qty")
+    def api_adjust_inventory_qty(pid: int, payload: dict) -> dict:
+        delta = int(payload.get("delta") or 0)
+        item = db.adjust_part_qty(pid, delta)
+        if not item:
+            return JSONResponse({"ok": False, "error": "Позиция не найдена"}, status_code=404)
+        return {"ok": True, "item": item, "items": db.list_parts()}
+
+    @router.delete("/api/inventory/{pid}")
+    def api_delete_inventory(pid: int) -> dict:
+        return {"ok": db.delete_part(pid), "items": db.list_parts()}
+
     return router

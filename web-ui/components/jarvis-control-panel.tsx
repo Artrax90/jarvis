@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AutomationBuilder } from './automation-builder'
 import { LiveWidgets } from './live-widgets'
+import { PartsInventory } from './parts-inventory'
 import {
   Activity,
   AlarmClock,
@@ -33,6 +34,7 @@ import {
   Moon,
   Music,
   Network,
+  Package,
   Pause,
   Play,
   Plus,
@@ -134,7 +136,7 @@ import {
 } from '@/lib/jarvis-api'
 
 type Language = 'EN' | 'RU'
-type View = 'dashboard' | 'live' | 'automations' | 'analytics' | 'settings' | 'flasher'
+type View = 'dashboard' | 'live' | 'automations' | 'inventory' | 'analytics' | 'settings' | 'flasher'
 
 const labels = {
   EN: {
@@ -1419,6 +1421,7 @@ export default function JarvisControlPanel() {
     ['dashboard', Activity, t.dashboard],
     ['live', Sparkles, lang === 'RU' ? 'Live-виджеты' : 'Live HUD'],
     ['automations', Zap, lang === 'RU' ? 'Автоматизации' : 'Automations'],
+    ['inventory', Package, lang === 'RU' ? 'Склад деталей' : 'Inventory'],
     ['analytics', BarChart3, t.analytics],
     ['settings', Settings2, t.settings],
     ['flasher', Radio, t.flasher],
@@ -1573,7 +1576,9 @@ export default function JarvisControlPanel() {
                     ? (lang === 'RU' ? 'Live-виджеты' : 'Live HUD')
                     : view === 'automations'
                       ? (lang === 'RU' ? 'Автоматизации' : 'Automations')
-                      : view === 'analytics'
+                      : view === 'inventory'
+                        ? (lang === 'RU' ? 'Склад деталей' : 'Inventory')
+                        : view === 'analytics'
                         ? t.analytics
                         : view === 'settings'
                           ? t.settings
@@ -2329,6 +2334,8 @@ export default function JarvisControlPanel() {
               notify={notify}
             />
           )}
+
+          {view === 'inventory' && <PartsInventory notify={notify} />}
 
           {view === 'analytics' && (
             <>

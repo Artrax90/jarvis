@@ -411,6 +411,7 @@ async def handle_smart_speaker_skill(
         db.set_setting("dnd_manual", "1")
         db.set_setting("focus_until_ts", str(time.time() + 90 * 60))
         await scheduler.sync_quiet_wake(True)
+        asyncio.create_task(scheduler._ha_post("/api/services/esphome/esp32_s3_jarvis_test_set_display_mood", {"mood": "focus", "duration_sec": 5400}))
         return {"speech": "Протокол тишины активирован на полтора часа: режим «Не беспокоить» и тихий отклик включены. Удачной работы, сэр.", "route": "skill_protocol_focus"}
 
     # 11. Tony Stark: "к нам гости / режим гостей"
@@ -418,11 +419,13 @@ async def handle_smart_speaker_skill(
         db.set_setting("guest_mode_until_ts", str(time.time() + 3 * 3600))
         db.set_setting("dnd_manual", "0")
         await scheduler._ha_post("/api/services/switch/turn_on", {"entity_id": NIGHTLIGHT_ENTITY})
+        asyncio.create_task(scheduler._ha_post("/api/services/esphome/esp32_s3_jarvis_test_set_display_mood", {"mood": "happy", "duration_sec": 60}))
         return {"speech": "Режим гостей включён на три часа: строгая проверка голоса ослаблена, подсветка активирована. Хорошего вечера, сэр.", "route": "skill_guest_mode"}
 
     # 12. Tony Stark: "самоуничтожение" (fun theatrical response!)
     if re.search(r"\b(?:самоуничтожен\w*|протокол\s+самоуничтожения)\b", low):
         asyncio.create_task(_play_self_destruct_flash(scheduler))
+        asyncio.create_task(scheduler._ha_post("/api/services/esphome/esp32_s3_jarvis_test_set_display_mood", {"mood": "alert", "duration_sec": 12}))
         return {
             "speech": "Принято. Активация протокола самоуничтожения. Пять... четыре... три... два... один... Шучу, сэр. Не буду же я портить такой красивый корпус из ореха.",
             "route": "skill_self_destruct",

@@ -827,8 +827,8 @@ async def _handle_skills_voice(text: str, text_low: str) -> str | None:
         r"^(?:пожалуйста\s+|джарвис\s+)?(?:(?:напиши|создай|добавь|сделай|сгенерируй)\s+(?:себе\s+|новый\s+|новое\s+|новую\s+)*(?:навык|скилл|умени[ея]|способност[ьи]|функци[юя]|модул[ья])|научись)\b",
         text_low,
     ):
-        async def _tg_cb(msg: str) -> None:
-            await scheduler.send_telegram(msg)
+        async def _tg_cb(msg: str, reply_markup: dict | None = None) -> None:
+            await scheduler.send_telegram(msg, reply_markup=reply_markup)
 
         _, reply, _ = await create_skill_from_prompt(text, db, notify_telegram=_tg_cb)
         return reply
@@ -1783,8 +1783,8 @@ def list_skills_api() -> dict:
 @app.post("/skills/create")
 @app.post("/api/skills/create")
 async def create_skill_api(req: SkillCreatePayload) -> dict:
-    async def _tg_cb(msg: str) -> None:
-        await scheduler.send_telegram(msg)
+    async def _tg_cb(msg: str, reply_markup: dict | None = None) -> None:
+        await scheduler.send_telegram(msg, reply_markup=reply_markup)
 
     ok, msg, sk = await create_skill_from_prompt(req.prompt, db, notify_telegram=_tg_cb)
     return {"ok": ok, "message": msg, "skill": sk}

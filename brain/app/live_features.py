@@ -364,4 +364,55 @@ async def handle_ada_voice_skill(raw_text: str, t_clean: str, db: JarvisDB) -> d
             return {"speech": f"Открываю {word} на компьютере.", "route": "skill_pc_app"}
         return {"speech": "Компьютер сейчас не отвечает.", "route": "skill_pc_app"}
 
+    # 6. Parts & Electronics Inventory ("запиши в инвентарь", "заказал", "приехали", "есть ли у меня", "что едет")
+    m_inv_add = re.match(
+        r"^(?:пожалуйста\s+|джарвис\s+)?(?:"
+        r"(?:запиши|добавь)\s+(?:в\s+)?(?:инвентар\w*|склад\w*|детал\w*)\s*[:,-]?\s*(.+)"
+        r"|(заказал\w*|приехал\w*|пришл\w*|купил\w*)\s+(?:(?:нов(?:ый|ую|ое|ые))\s+)?(.+)"
+        r")$",
+        raw,
+        re.IGNORECASE,
+    )
+    if m_inv_add and hasattr(db, "add_part"):
+        verb = (m_inv_add.group(2) or "").lower()
+        body = (m_inv_add.group(1) or m_inv_add.group(3) or "").strip(" .!?")
+        # Avoid intercepting "купил хлеб" grocery items unless clearly electronics or explicit inventory
+        is_explicit = bool(m_inv_add.group(1))
+        is_elec = bool(re.search(r"esp|плат\w*|датчик\w*|диод\w*|кольц\w*|резистор\w*|конденсатор\w*|усил\w*|динамик\w*|кабель\w*|провод\w*|экран\w*|диспле\w*|радар\w*|блок\s+питан|бп|шлейф\w*|разъ[её]м\w*|переходник\w*|scd41|ld2410|max98357|es8311|es7210|ws2812|gc9a01|ft6336", body, re.IGNORECASE))
+        if is_explicit or is_elec:
+            m_loc = re.search(r"\b(?:в|на)\s+([^,.]+(?:коробк\w*|ящик\w*|полк\w*|стол\w*|шкаф\w*|кейс\w*|пакет\w*).*)$", body, re.IGNORECASE)
+            loc = m_loc.group(1).strip() if m_loc else ""
+            if m_loc:
+                body = body[: m_loc.start()].strip(" ,.-")
+            m_qty = re.match(r"^(\d+)\s*(?:шт\w*\.?|штук\w*|x|×)?\s*(.+)$", body, re.IGNORECASE)
+            qty = int(m_qty.group(1)) if m_qty else 1
+            part_name = (m_qty.group(2) if m_qty else body).strip(" ,.-")
+            status = "ordered" if verb.startswith("заказ") else "stock"
+            if len(part_name) >= 2:
+                item = db.add_part(name=part_name, qty=qty, location=loc, status=status)
+                st_txt = "отметил в заказах" if status == "ordered" else "добавил на склад"
+                loc_txt = f" (место: {loc})" if loc else ""
+                return {"speech": f"Готово, {st_txt}: {item['name']} — {item['qty']} шт.{loc_txt}.", "route": "skill_inventory_add"}
+
+    if re.search(r"\b(?:что\s+(?:едет|в\s+заказах|заказано)|какие\s+детали\s+едут|список\s+заказов\s+детал)\b", low) and hasattr(db, "list_parts"):
+        items = db.list_parts(status="ordered")
+        if not items:
+            return {"speech": "В списке ожидаемых деталей пока пусто.", "route": "skill_inventory_ordered"}
+        summary = ", ".join(f"{it['name']} ({it['qty']} шт.)" for it in items[:6])
+        return {"speech": f"Сейчас в заказах: {summary}.", "route": "skill_inventory_ordered"}
+
+    m_inv_find = re.search(r"(?:есть\s+ли\s+у\s+меня|где\s+(?:лежит|лежат|у\s+меня)|сколько\s+у\s+меня\s+(?:осталось\s+)?)\s+(.+)$", low)
+    if m_inv_find and hasattr(db, "list_parts"):
+        q_part = m_inv_find.group(1).strip(" ?.!")
+        # Skip non-hardware queries
+        if len(q_part) >= 3 and not re.search(r"\b(?:денег|времени|напоминан|замет|будильник|встреч|дел)\b", q_part):
+            hits = db.list_parts(q=q_part)
+            if hits:
+                parts_txt = []
+                for h in hits[:4]:
+                    st_lbl = "в наличии" if h["status"] == "stock" else ("едет" if h["status"] == "ordered" else "израсходовано")
+                    loc_s = f", лежит: {h['location']}" if h.get("location") else ""
+                    parts_txt.append(f"{h['name']} — {h['qty']} шт. ({st_lbl}{loc_s})")
+                return {"speech": "На складе нашлось: " + "; ".join(parts_txt) + ".", "route": "skill_inventory_find"}
+
     return None

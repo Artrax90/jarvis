@@ -358,6 +358,20 @@ class JarvisDB:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS parts_inventory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'электроника',
+                    qty INTEGER NOT NULL DEFAULT 1,
+                    location TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'stock',
+                    notes TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS voice_routines (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     title TEXT NOT NULL,
@@ -1062,10 +1076,12 @@ class JarvisDB:
         triggers: list[str],
         code: str,
         last_test_output: str = "",
+        enabled: int = 1,
     ) -> int:
         import json as _json
         now_str = datetime.now().isoformat(timespec="seconds")
         trig_json = _json.dumps(triggers, ensure_ascii=False)
+        en_val = 1 if enabled else 0
         with self._lock:
             existing = self._conn.execute("SELECT id FROM skills WHERE slug = ?", (slug,)).fetchone()
             if existing:
@@ -1073,19 +1089,19 @@ class JarvisDB:
                     """
                     UPDATE skills
                     SET title = ?, description = ?, triggers_json = ?, code = ?,
-                        enabled = 1, last_test_output = ?, updated_at = ?
+                        enabled = ?, last_test_output = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (title, description, trig_json, code, last_test_output, now_str, existing["id"]),
+                    (title, description, trig_json, code, en_val, last_test_output, now_str, existing["id"]),
                 )
                 self._conn.commit()
                 return int(existing["id"])
             cur = self._conn.execute(
                 """
                 INSERT INTO skills (slug, title, description, triggers_json, code, enabled, hits, last_test_output, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, 1, 0, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
-                (slug, title, description, trig_json, code, last_test_output, now_str, now_str),
+                (slug, title, description, trig_json, code, en_val, last_test_output, now_str, now_str),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -1109,6 +1125,15 @@ class JarvisDB:
         with self._lock:
             row = self._conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
             return self._decode_skill_row(row) if row else None
+
+    def set_skill_enabled(self, skill_id: int, enabled: bool) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT id FROM skills WHERE id = ?", (skill_id,)).fetchone()
+            if not row:
+                return None
+            self._conn.execute("UPDATE skills SET enabled = ? WHERE id = ?", (1 if enabled else 0, skill_id))
+            self._conn.commit()
+            return self.get_skill_by_id(skill_id)
 
     def toggle_skill(self, skill_id: int) -> dict | None:
         with self._lock:
@@ -1425,6 +1450,87 @@ class JarvisDB:
     def delete_routine(self, rid: int) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM voice_routines WHERE id = ?", (rid,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # --- Parts & Electronics Inventory (ada-jarvis-public inspired) ---
+    def list_parts(self, status: str = "", q: str = "") -> list[dict]:
+        sql = "SELECT * FROM parts_inventory"
+        conds: list[str] = []
+        args: list[object] = []
+        if status and status in ("stock", "ordered", "used"):
+            conds.append("status = ?")
+            args.append(status)
+        if q.strip():
+            like = f"%{q.strip().lower()}%"
+            conds.append("(LOWER(name) LIKE ? OR LOWER(location) LIKE ? OR LOWER(category) LIKE ? OR LOWER(notes) LIKE ?)")
+            args.extend([like, like, like, like])
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        sql += " ORDER BY CASE status WHEN 'stock' THEN 0 WHEN 'ordered' THEN 1 ELSE 2 END, LOWER(name) ASC"
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+
+    def add_part(self, name: str, category: str = "электроника", qty: int = 1, location: str = "", status: str = "stock", notes: str = "") -> dict:
+        now_str = datetime.now().isoformat(timespec="seconds")
+        st = status if status in ("stock", "ordered", "used") else "stock"
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO parts_inventory (name, category, qty, location, status, notes, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (name.strip()[:120], (category or "электроника").strip()[:40], max(0, int(qty)), location.strip()[:100], st, notes.strip()[:300], now_str),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM parts_inventory WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def update_part(self, pid: int, **fields) -> dict | None:
+        allowed = {"name", "category", "qty", "location", "status", "notes"}
+        sets: list[str] = []
+        vals: list[object] = []
+        for k, v in fields.items():
+            if k not in allowed or v is None:
+                continue
+            if k == "qty":
+                sets.append("qty = ?")
+                vals.append(max(0, int(v)))
+            elif k == "status":
+                st = str(v) if str(v) in ("stock", "ordered", "used") else "stock"
+                sets.append("status = ?")
+                vals.append(st)
+            else:
+                sets.append(f"{k} = ?")
+                vals.append(str(v).strip()[:300])
+        if not sets:
+            with self._lock:
+                r = self._conn.execute("SELECT * FROM parts_inventory WHERE id = ?", (pid,)).fetchone()
+                return dict(r) if r else None
+        sets.append("updated_at = ?")
+        vals.append(datetime.now().isoformat(timespec="seconds"))
+        vals.append(pid)
+        with self._lock:
+            self._conn.execute(f"UPDATE parts_inventory SET {', '.join(sets)} WHERE id = ?", vals)
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM parts_inventory WHERE id = ?", (pid,)).fetchone()
+            return dict(row) if row else None
+
+    def adjust_part_qty(self, pid: int, delta: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT qty FROM parts_inventory WHERE id = ?", (pid,)).fetchone()
+            if not row:
+                return None
+            new_qty = max(0, int(row["qty"]) + int(delta))
+            now_str = datetime.now().isoformat(timespec="seconds")
+            self._conn.execute("UPDATE parts_inventory SET qty = ?, updated_at = ? WHERE id = ?", (new_qty, now_str, pid))
+            self._conn.commit()
+            out = self._conn.execute("SELECT * FROM parts_inventory WHERE id = ?", (pid,)).fetchone()
+            return dict(out) if out else None
+
+    def delete_part(self, pid: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM parts_inventory WHERE id = ?", (pid,))
             self._conn.commit()
             return cur.rowcount > 0
 

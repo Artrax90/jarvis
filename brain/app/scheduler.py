@@ -202,18 +202,21 @@ class JarvisScheduler:
         cid = (self.db.get_setting("tg_chat_id", "") or TG_CHAT_ID).strip()
         return tok, cid
 
-    async def send_telegram(self, text: str) -> tuple[bool, str]:
+    async def send_telegram(self, text: str, reply_markup: dict | None = None) -> tuple[bool, str]:
         tok, cid = self.get_telegram_credentials()
         if tok and cid:
             url = f"https://api.telegram.org/bot{tok}/sendMessage"
             timeout = aiohttp.ClientTimeout(total=10)
+            body: dict = {"chat_id": cid, "text": text}
+            if reply_markup:
+                body["reply_markup"] = reply_markup
             try:
                 async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.post(url, json={"chat_id": cid, "text": text}) as resp:
+                    async with session.post(url, json=body) as resp:
                         if resp.status < 300:
                             return True, "sent"
-                        body = await resp.text()
-                        _LOGGER.warning("Telegram send failed %s: %s", resp.status, body[:200])
+                        resp_txt = await resp.text()
+                        _LOGGER.warning("Telegram send failed %s: %s", resp.status, resp_txt[:200])
                         return False, f"http_{resp.status}"
             except Exception as e:
                 _LOGGER.warning("Telegram request error: %s", e)

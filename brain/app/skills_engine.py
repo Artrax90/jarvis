@@ -298,21 +298,38 @@ async def create_skill_from_prompt(
             continue
 
         file_path = save_skill_file(slug, code)
-        skill_id = db.upsert_skill(slug, title, desc, triggers, code, last_test_output=run_out)
+        # Approval gate (Ada-SI inspired): save disabled until user approves via Telegram button or Web UI
+        require_approval = bool(notify_telegram)
+        skill_id = db.upsert_skill(slug, title, desc, triggers, code, last_test_output=run_out, enabled=(0 if require_approval else 1))
         saved = db.get_skill_by_id(skill_id)
-        _LOGGER.info("Self-coded skill ready: %s (%s) -> %s", slug, file_path, run_out[:80])
+        _LOGGER.info("Self-coded skill staged (approval=%s): %s (%s) -> %s", require_approval, slug, file_path, run_out[:80])
 
         if notify_telegram:
             preview = code if len(code) <= 1400 else code[:1400] + "\n# ..."
             tg_msg = (
-                f"🧠 Новый навык Джарвиса: «{title}» (`{slug}`)\n"
+                f"🧠 Новый навык ждёт одобрения: «{title}» (`{slug}`)\n"
                 f"Триггеры: {', '.join(triggers[:5])}\n"
                 f"Автотест («{test_q}»): {run_out}\n\n"
                 f"```python\n{preview}\n```"
             )
-            asyncio.create_task(notify_telegram(tg_msg))
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": f"✅ Включить #{skill_id}", "callback_data": f"j:sk_ok:{skill_id}"},
+                        {"text": f"🗑 Отклонить #{skill_id}", "callback_data": f"j:sk_del:{skill_id}"},
+                    ]
+                ]
+            }
+            try:
+                asyncio.create_task(notify_telegram(tg_msg, markup))
+            except TypeError:
+                asyncio.create_task(notify_telegram(tg_msg))
 
-        return True, f"Готово. Навык «{title}» написан, проверен в песочнице и активирован. Отчёт отправил в Телеграм.", saved
+        return (
+            True,
+            f"Навык «{title}» написан и прошёл проверку в песочнице. Отправил код в Telegram на подтверждение — нажмите «Включить», и он сразу активируется.",
+            saved,
+        )
 
     return False, f"Не удалось безопасно собрать навык: {last_err or 'ошибка генерации'}.", None
 

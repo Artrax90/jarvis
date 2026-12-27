@@ -702,6 +702,35 @@ class JarvisTelegramGateway:
                     "reply_markup": self._quick_keyboard(),
                 })
             return
+        if data.startswith("j:sk_ok:"):
+            sid_s = data.split("j:sk_ok:", 1)[1].strip()
+            if sid_s.isdigit():
+                sk = self.db.set_skill_enabled(int(sid_s), True)
+                if sk:
+                    await self._tg_api(session, tok, "sendMessage", {
+                        "chat_id": cid,
+                        "text": f"✅ Навык «{sk['title']}» (#{sid_s}) одобрен и активирован!",
+                    })
+                else:
+                    await self._tg_api(session, tok, "sendMessage", {"chat_id": cid, "text": "Навык не найден."})
+            return
+
+        if data.startswith("j:sk_del:"):
+            sid_s = data.split("j:sk_del:", 1)[1].strip()
+            if sid_s.isdigit():
+                from .skills_engine import delete_skill_file
+
+                slug = self.db.delete_skill_by_id(int(sid_s))
+                if slug:
+                    delete_skill_file(slug)
+                    await self._tg_api(session, tok, "sendMessage", {
+                        "chat_id": cid,
+                        "text": f"🗑 Навык #{sid_s} (`{slug}`) отклонён и удалён.",
+                    })
+                else:
+                    await self._tg_api(session, tok, "sendMessage", {"chat_id": cid, "text": "Навык не найден."})
+            return
+
         if data.startswith("j:rt_run:"):
             rid_s = data.split("j:rt_run:", 1)[1].strip()
             if rid_s.isdigit():
