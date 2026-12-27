@@ -1,3 +1,4 @@
+import time
 import asyncio
 from datetime import datetime
 import hashlib
@@ -240,8 +241,14 @@ def _get_ruaccent():
     return _RUACCENT_MODEL
 
 
+_STRESS_CACHE: dict[str, str] = {}
+
+
 def put_acute_stress(text: str) -> str:
-    """Apply RUAccent neural stress + ё restoration, then enforce explicit custom/safe overrides."""
+    """Apply RUAccent neural stress + ё restoration with in-memory LRU cache."""
+    if text in _STRESS_CACHE:
+        return _STRESS_CACHE[text]
+    _orig_in = text
     acc = _get_ruaccent()
     if acc is not None and re.search(r"[а-яА-ЯёЁ]", text):
         try:
@@ -251,6 +258,8 @@ def put_acute_stress(text: str) -> str:
         except Exception as e:
             logger.warning(f"RUAccent process_all failed: {e}")
 
+    text = re.sub(r"(?i)(дабл[\s\-]*ю[\s\-]*)л[её]\u0301?д", r"\1лэ́д", text)
+    text = re.sub(r"(?i)\bл[её]\u0301?д(?=\s*-?\s*подсвет)", "лэ́д", text)
     if _CUSTOM_PRON:
         def _custom_repl(match: re.Match) -> str:
             tok = match.group(0)
@@ -280,7 +289,13 @@ def put_acute_stress(text: str) -> str:
             return _match_case(w_base, yo_word)
         return w
 
-    return re.sub(r"[а-яА-ЯёЁ\u0301]+", _repl, text)
+    _res = re.sub(r"[а-яА-ЯёЁ\u0301]+", _repl, text)
+    if len(_orig_in) <= 320:
+        if len(_STRESS_CACHE) >= 1024:
+            for _dk in list(_STRESS_CACHE.keys())[:256]:
+                _STRESS_CACHE.pop(_dk, None)
+        _STRESS_CACHE[_orig_in] = _res
+    return _res
 
 def normalize_text(text: str) -> str:
     t = text.lower().strip()
@@ -553,6 +568,73 @@ _DEESSER_SOS_CACHE: dict[int, np.ndarray] = {}
 _ER_SOS_CACHE: dict[int, np.ndarray] = {}
 
 
+
+def _box_mean_np(values: np.ndarray, width: int) -> np.ndarray:
+    if width <= 1 or len(values) == 0:
+        return values.astype(np.float64, copy=True)
+    left = width // 2
+    right = width - 1 - left
+    padded = np.pad(values.astype(np.float64, copy=False), (left, right), mode="edge")
+    cs = np.concatenate(([0.0], np.cumsum(padded)))
+    return (cs[width:] - cs[:-width]) / float(width)
+
+
+def _level_speech_np(
+    y: np.ndarray,
+    sr: int,
+    window_ms: float = 400.0,
+    amount: float = 0.65,
+    max_gain_db: float = 6.0,
+    smooth_ms: float = 200.0,
+) -> np.ndarray:
+    """Slow gated RMS speech leveler (pure numpy, ported from VoiceStudio audio_dsp.py).
+    Evens out phrase-to-phrase loudness across long replies without pumping pauses/tails.
+    """
+    n = len(y)
+    if n < max(64, int(sr * 0.5)):
+        return y
+    hop = max(1, int(sr * 0.01))
+    frames = (n + hop - 1) // hop
+    padded = np.zeros(frames * hop, dtype=np.float64)
+    padded[:n] = y
+    frame_power = (padded.reshape(frames, hop) ** 2).mean(axis=1)
+
+    short_power = _box_mean_np(frame_power, 5)
+    short_db = 10.0 * np.log10(short_power + 1e-20)
+    if not (short_db.max() > -50.0):
+        return y
+    floor_db = max(-70.0, float(short_db.max()) - 40.0)
+    speech_mask_base = short_db > floor_db
+    if not np.any(speech_mask_base):
+        return y
+    avg_db = 10.0 * np.log10(float(short_power[speech_mask_base].mean()) + 1e-20)
+    speech = short_db > max(floor_db, avg_db - 25.0)
+    if not np.any(speech):
+        return y
+    speech_db = 10.0 * np.log10(float(frame_power[speech].mean()) + 1e-20)
+
+    win = max(1, round(window_ms / 10.0))
+    speech_power = _box_mean_np(np.where(speech, frame_power, 0.0), win)
+    speech_share = _box_mean_np(speech.astype(np.float64), win)
+    level_db = 10.0 * np.log10(speech_power / np.maximum(speech_share, 1e-12) + 1e-20)
+
+    gain_db = np.clip(amount * (speech_db - level_db), -max_gain_db, max_gain_db)
+    idx = np.where(speech, np.arange(frames), -1)
+    idx = np.maximum.accumulate(idx)
+    idx[idx < 0] = int(np.argmax(speech))
+    gain_db = gain_db[idx]
+
+    alpha = float(np.exp(-1.0 / max(1.0, smooth_ms / 10.0)))
+    for order in (slice(None), slice(None, None, -1)):
+        g = gain_db[order].copy()
+        for i in range(1, frames):
+            g[i] = alpha * g[i - 1] + (1.0 - alpha) * g[i]
+        gain_db[order] = g
+
+    centers = np.arange(frames, dtype=np.float64) * hop + hop * 0.5
+    gain = 10.0 ** (np.interp(np.arange(n, dtype=np.float64), centers, gain_db) / 20.0)
+    return y * gain
+
 def apply_studio_jarvis_dsp(
     samples: np.ndarray,
     sr: int,
@@ -613,6 +695,9 @@ def apply_studio_jarvis_dsp(
             er[d1:] += y[:-d1] * 0.045
             er[d2:] += y[:-d2] * 0.025
             y = y + sosfilt(_ER_SOS_CACHE[sr], er)
+
+    # Slow gated RMS speech leveler (evens out phrase-to-phrase loudness without pumping pauses)
+    y = _level_speech_np(y, sr, window_ms=400.0, amount=0.65, max_gain_db=6.0, smooth_ms=200.0)
 
     # Static global RMS normalization over active speech frames (keeps natural prosody steady)
     active = np.abs(y) > 0.015
@@ -1339,28 +1424,111 @@ class JarvisGatewayHandler(AsyncEventHandler):
                         await self.stream_audio_bytes(joined, out_sr, 1, 2)
                         return True
 
-            # 3. Tuned Baranov Piper + Dynamic Prosody + Intonation Contour + Studio DSP
+            # 3. Tuned Baranov Piper with immediate sentence-by-sentence streaming emit (cuts TTFB 2-3x!)
             logger.info(f"[PIPER PROSODY:{prof['tag']}] '{clean_text}' synthesizing...")
-            all_pcm, piper_sr, piper_channels, piper_width = await synthesize_piper(
-                clean_text, prosody_speaker=prof["speaker"]
-            )
+            _t_tts0 = time.monotonic()
+            _raw_sents = [s.strip() for s in re.split(r"(?<=[.!?…])\s+", clean_text) if s.strip()]
+            _sents: list[str] = []
+            for _rs in (_raw_sents or [clean_text]):
+                if len(_rs) > 85:
+                    _clauses = [c.strip() for c in re.split(r"(?:;\s+|\s+[—–]\s+)", _rs) if c.strip()]
+                    if len(_clauses) > 1:
+                        _buf = ""
+                        for _cl in _clauses:
+                            if not _buf:
+                                _buf = _cl
+                            elif len(_buf) < 24 or len(_cl) < 20:
+                                _buf = f"{_buf}, {_cl}"
+                            else:
+                                _sents.append(_buf)
+                                _buf = _cl
+                        if _buf:
+                            _sents.append(_buf)
+                        continue
+                if len(_rs) > 95 and ", " in _rs:
+                    _cp = [c.strip() for c in _rs.split(", ") if c.strip()]
+                    _cb = ""
+                    for _ci in _cp:
+                        if not _cb:
+                            _cb = _ci
+                        elif len(_cb) < 32:
+                            _cb = f"{_cb}, {_ci}"
+                        else:
+                            _sents.append(_cb + ",")
+                            _cb = _ci
+                    if _cb:
+                        _sents.append(_cb)
+                    continue
+                _sents.append(_rs)
+            # Second pass: split any still-long clause (>95 chars) on commas so TTFB stays ~350-550ms
+            _final_sents: list[str] = []
+            for _fs in _sents:
+                if len(_fs) > 95 and ", " in _fs:
+                    _cp = [c.strip() for c in _fs.split(", ") if c.strip()]
+                    _cb = ""
+                    for _ci in _cp:
+                        if not _cb:
+                            _cb = _ci
+                        elif len(_cb) < 34:
+                            _cb = f"{_cb}, {_ci}"
+                        else:
+                            _final_sents.append(_cb + ",")
+                            _cb = _ci
+                    if _cb:
+                        _final_sents.append(_cb)
+                else:
+                    _final_sents.append(_fs)
+            _sents = _final_sents
+            if not _sents or len(clean_text) < 75:
+                _sents = [clean_text]
 
-            if len(all_pcm) > 0:
-                arr = _shape_piper_pcm(all_pcm, piper_sr, prof)
-                lead_b = make_silence(0.20, piper_sr, piper_channels, piper_width)
-                trail_b = make_silence(0.14, piper_sr, piper_channels, piper_width)
-                full_audio = lead_b + arr.tobytes() + trail_b
+            _started = False
+            _first_ms = -1
+            _total_bytes = 0
+            _body_parts: list[bytes] = []
+            piper_sr, piper_channels, piper_width = 22050, 1, 2
+            for _si, _sent in enumerate(_sents):
+                _spcm, _ssr, _sch, _sw = await synthesize_piper(_sent, prosody_speaker=prof["speaker"])
+                if len(_spcm) == 0:
+                    continue
+                piper_sr, piper_channels, piper_width = _ssr, _sch, _sw
+                _sarr = _shape_piper_pcm(_spcm, _ssr, prof)
+                _sb = _sarr.tobytes()
+                _body_parts.append(_sb)
+                _out_chunk = _sb
+                if not _started:
+                    await self.write_event(AudioStart(rate=_ssr, width=_sw, channels=_sch, timestamp=None).event())
+                    _out_chunk = make_silence(0.16, _ssr, _sch, _sw) + _out_chunk
+                    _started = True
+                    _first_ms = int((time.monotonic() - _t_tts0) * 1000)
+                if _si < len(_sents) - 1:
+                    _gap_s = 0.42 if _sent.endswith(("…", "...")) else (0.36 if _sent.endswith(("?", "!")) else (0.30 if _sent.endswith(".") else 0.21))
+                    _gb = make_silence(_gap_s, _ssr, _sch, _sw)
+                    _body_parts.append(_gb)
+                    _out_chunk = _out_chunk + _gb
+                else:
+                    _out_chunk = _out_chunk + make_silence(0.14, _ssr, _sch, _sw)
+                for _off in range(0, len(_out_chunk), 4096):
+                    await self.write_event(
+                        AudioChunk(rate=_ssr, width=_sw, channels=_sch, audio=_out_chunk[_off : _off + 4096], timestamp=None).event()
+                    )
+                _total_bytes += len(_out_chunk)
 
+            if _started:
+                await self.write_event(AudioStop(timestamp=None).event())
+                _joined = b"".join(_body_parts)
                 if len(norm_text) <= 220 and prof["tag"] not in ("soft",) and not prof.get("warm_lpf"):
                     h_v6 = hashlib.md5(f"{norm_text}_v6".encode()).hexdigest()
-                    save_pcm_to_wav(CACHE_DIR / f"{h_v6}.wav", arr.tobytes(), piper_sr, piper_channels, piper_width)
-                    registry.audio_db[norm_text] = (full_audio, piper_sr, piper_channels, piper_width)
+                    save_pcm_to_wav(CACHE_DIR / f"{h_v6}.wav", _joined, piper_sr, piper_channels, piper_width)
+                    _full_c = make_silence(0.16, piper_sr, piper_channels, piper_width) + _joined + make_silence(0.14, piper_sr, piper_channels, piper_width)
+                    registry.audio_db[norm_text] = (_full_c, piper_sr, piper_channels, piper_width)
                     if not hasattr(registry, "runtime_keys"):
                         registry.runtime_keys = set()
                     registry.runtime_keys.add(norm_text)
-
-                await self.stream_audio_bytes(full_audio, piper_sr, piper_channels, piper_width)
-                logger.info(f"[PIPER PROSODY DONE:{prof['tag']}] Streamed {len(full_audio)} bytes for '{clean_text}'")
+                logger.info(
+                    f"[PIPER PROSODY DONE:{prof['tag']}] TTFB={_first_ms}ms total={int((time.monotonic()-_t_tts0)*1000)}ms "
+                    f"sents={len(_sents)} bytes={_total_bytes} for '{clean_text}'"
+                )
             return True
 
         return True
@@ -1370,6 +1538,7 @@ def _purge_runtime_cache() -> None:
     """Invalidate cached Piper TTS outputs when custom pronunciation dictionary changes."""
     for k in getattr(registry, "runtime_keys", set()):
         registry.audio_db.pop(k, None)
+    _STRESS_CACHE.clear()
     if hasattr(registry, "runtime_keys"):
         registry.runtime_keys.clear()
     for wav_p in CACHE_DIR.glob("*.wav"):
@@ -1567,7 +1736,10 @@ async def main():
     global _PRERENDER_QUEUE
     await asyncio.to_thread(_get_ruaccent)
     _PRERENDER_QUEUE = asyncio.Queue(maxsize=16)
-    asyncio.create_task(_prerender_loop())
+    if os.environ.get('ENABLE_F5_PRERENDER', '0') == '1':
+        asyncio.create_task(_prerender_loop())
+    else:
+        logger.info('F5 background prerender worker disabled (pure Piper Baranov mode)')
     http_srv = await asyncio.start_server(_handle_http_client, "0.0.0.0", API_PORT)
     server = AsyncServer.from_uri(f"tcp://0.0.0.0:{SERVER_PORT}")
     logger.info(

@@ -149,6 +149,13 @@ class JarvisScheduler:
         self.dismiss_alarm()
         if self._task:
             self._task.cancel()
+        sess = getattr(self, "_http_session", None)
+        if sess is not None and not sess.closed:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(sess.close())
+            except RuntimeError:
+                pass
 
     def dismiss_alarm(self) -> bool:
         was_ringing = self.is_alarm_ringing
@@ -290,28 +297,62 @@ class JarvisScheduler:
             _LOGGER.warning("Telegram sendVideo error: %s", e)
             return False, "network_error"
 
+    def _get_http_session(self) -> aiohttp.ClientSession:
+        sess = getattr(self, "_http_session", None)
+        if sess is None or sess.closed:
+            conn = aiohttp.TCPConnector(limit=32, keepalive_timeout=60, ttl_dns_cache=300)
+            sess = aiohttp.ClientSession(connector=conn)
+            self._http_session = sess
+        return sess
+
+    def invalidate_states_cache(self) -> None:
+        self._states_cache = None
+        self._states_cache_ts = 0.0
+        self._states_by_id = None
+
     async def _ha_post(self, path: str, payload: dict) -> dict | list | None:
         headers = {"Authorization": f"Bearer {HA_TOKEN}", "Content-Type": "application/json"}
         timeout = aiohttp.ClientTimeout(total=25)
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(f"{HA_URL}{path}", json=payload, headers=headers) as resp:
-                    if resp.status < 300:
-                        return await resp.json()
-                    txt = await resp.text()
-                    _LOGGER.warning("HA POST %s -> %s: %s", path, resp.status, txt[:200])
+            session = self._get_http_session()
+            async with session.post(f"{HA_URL}{path}", json=payload, headers=headers, timeout=timeout) as resp:
+                if path.startswith("/api/services/"):
+                    self.invalidate_states_cache()
+                if resp.status < 300:
+                    return await resp.json()
+                txt = await resp.text()
+                _LOGGER.warning("HA POST %s -> %s: %s", path, resp.status, txt[:200])
         except Exception as e:
             _LOGGER.warning("HA POST %s failed: %s", path, e)
         return None
 
-    async def _ha_get(self, path: str) -> dict | None:
+    async def _ha_get(self, path: str) -> dict | list | None:
+        now = time.monotonic()
+        cache_ttl = 2.5
+        cached_list = getattr(self, "_states_cache", None)
+        cache_ts = float(getattr(self, "_states_cache_ts", 0.0) or 0.0)
+        if cached_list is not None and (now - cache_ts) < cache_ttl:
+            if path == "/api/states":
+                return cached_list
+            if path.startswith("/api/states/"):
+                eid = path[len("/api/states/"):]
+                by_id = getattr(self, "_states_by_id", None)
+                if by_id is not None and eid in by_id:
+                    return by_id[eid]
         headers = {"Authorization": f"Bearer {HA_TOKEN}"}
         timeout = aiohttp.ClientTimeout(total=10)
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(f"{HA_URL}{path}", headers=headers) as resp:
-                    if resp.status < 300:
-                        return await resp.json()
+            session = self._get_http_session()
+            async with session.get(f"{HA_URL}{path}", headers=headers, timeout=timeout) as resp:
+                if resp.status < 300:
+                    data = await resp.json()
+                    if path == "/api/states" and isinstance(data, list):
+                        self._states_cache = data
+                        self._states_cache_ts = time.monotonic()
+                        self._states_by_id = {
+                            str(x.get("entity_id")): x for x in data if isinstance(x, dict) and x.get("entity_id")
+                        }
+                    return data
         except Exception as e:
             _LOGGER.warning("HA GET %s failed: %s", path, e)
         return None
@@ -524,6 +565,52 @@ class JarvisScheduler:
         res = await self._ha_post(f"/api/services/switch/{svc}", {"entity_id": QUIET_WAKE_SWITCH})
         if res is not None:
             self._last_quiet_state = active
+            asyncio.create_task(self.sync_display_mode_mood(force=True))
+
+    async def sync_display_mode_mood(self, force: bool = False) -> str:
+        """Keep ESP32-S3 display color synced with active mode (cinema/focus/dnd/night/guest/normal)."""
+        now_ts = time.time()
+        # Respect short theatrical overrides (e.g. 12s alert on 'самоуничтожение')
+        if not force and now_ts < float(getattr(self, "_display_mood_hold_until", 0.0) or 0.0):
+            return str(getattr(self, "_last_display_mood", "") or "")
+
+        guest_until = 0.0
+        try:
+            guest_until = float(self.db.get_setting("guest_mode_until_ts", "0") or 0)
+        except ValueError:
+            guest_until = 0.0
+
+        if self.is_cinema_active():
+            mood = "sleepy"   # muted breathing blue — clear cinema/movie indicator
+            dur = 7200
+        elif self.is_focus_active() or self.db.get_setting("dnd_manual", "0") == "1":
+            mood = "focus"    # violet — silence / work / focus / DND
+            dur = 7200
+        elif self.is_night_active():
+            mood = "sleepy"   # soft breathing blue — night mode
+            dur = 7200
+        elif guest_until > now_ts:
+            mood = "happy"    # emerald green — guest mode
+            dur = 7200
+        else:
+            mood = ""         # cyan — normal default (or auto co2_warn >= 1200ppm)
+            dur = 0
+
+        last_mood = getattr(self, "_last_display_mood", None)
+        last_sent = float(getattr(self, "_last_display_mood_ts", 0.0) or 0.0)
+        # Re-send only when mood changes, force=True, or every 55 min to extend ESP32 2h cap
+        if not force and last_mood == mood and (not mood or (now_ts - last_sent) < 3300.0):
+            return mood
+
+        res = await self._ha_post(
+            "/api/services/esphome/esp32_s3_jarvis_test_set_display_mood",
+            {"mood": mood, "duration_sec": dur},
+        )
+        if res is not None:
+            self._last_display_mood = mood
+            self._last_display_mood_ts = now_ts
+            _LOGGER.info("Display mood synced -> %r (dur=%ds)", mood or "default_cyan", dur)
+        return mood
 
     async def sync_tts_mood(self, night_active: bool, cinema_active: bool, force: bool = False) -> None:
         state_pair = (bool(night_active), bool(cinema_active))

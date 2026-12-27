@@ -422,7 +422,33 @@ class PiperEventHandler(AsyncEventHandler):
         if "noise_w_scale" in prosody_overrides:
             syn_config.noise_w_scale = prosody_overrides["noise_w_scale"]
 
-        _VOICE.synthesize_wav(text, wav_writer, syn_config)
+        if "пасмур" in (text or "").replace("\u0301", "").lower():
+            import numpy as _np
+            _ph_sents = _VOICE.phonemize(text)
+            _pat1 = ["p", "ˈ", "ɑ", "s", "m", "u", "r", "n"]
+            _pat2 = ["p", "a", "s", "m", "ˈ", "u", "r", "n"]
+            _rep = ["p", "ˈ", "ɑ", "ˈ", "ɑ", "s", "m", "u", "r", "n"]
+            _patched_chunks = []
+            for _phs in _ph_sents:
+                _out_ph = []
+                _i = 0
+                while _i < len(_phs):
+                    if _phs[_i:_i + 8] == _pat1 or _phs[_i:_i + 8] == _pat2:
+                        _LOGGER.info("IPA override applied for пасмурно")
+                        _out_ph.extend(_rep)
+                        _i += 8
+                    else:
+                        _out_ph.append(_phs[_i])
+                        _i += 1
+                _ids = _VOICE.phonemes_to_ids(_out_ph)
+                _aud = _VOICE.phoneme_ids_to_audio(_ids, syn_config=syn_config)
+                _patched_chunks.append((_np.clip(_aud, -1.0, 1.0) * 32767.0).astype(_np.int16).tobytes())
+            wav_writer.setframerate(_VOICE.config.sample_rate)
+            wav_writer.setsampwidth(2)
+            wav_writer.setnchannels(1)
+            wav_writer.writeframes(b"".join(_patched_chunks))
+        else:
+            _VOICE.synthesize_wav(text, wav_writer, syn_config)
 
     def _synthesize_omnivoice(
         self,

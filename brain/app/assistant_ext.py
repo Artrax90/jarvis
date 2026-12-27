@@ -311,10 +311,12 @@ def _pick_managed_server(db: Any, text_low: str) -> dict | None:
                     "SELECT payload_json, expires_at FROM pending_confirmations "
                     "WHERE action_type IN ('infra_exec', 'docker_deploy') ORDER BY rowid DESC LIMIT 1"
                 ).fetchone()
-            if r_last and r_last[0] and (time.time() - (float(r_last[1] or 0) - 600.0)) < 900.0:
+            if r_last and r_last[0] and (time.time() - (float(r_last[1] or 0) - 600.0)) < 180.0:
                 sid = int(json.loads(r_last[0]).get("server_id") or 0)
                 if sid:
-                    chosen = next((s for s in servers if int(s["id"]) == sid), None)
+                    _cand = next((s for s in servers if int(s["id"]) == sid), None)
+                    if _cand and str(_cand.get("host") or "") != "192.168.1.196":
+                        chosen = _cand
         except Exception:
             pass
     if chosen is None:
@@ -1475,7 +1477,7 @@ async def handle_fast_local_intent(
             await _tg_send(scheduler, tg_card)
         names_preview = ", ".join(r.split(" — ")[0].lstrip("• ").split(" (")[0] for r in rows_run[:8])
         speech = (
-            f"На {srv_label} всего {total} контейнеров: работают {len(rows_run)}, остановлены {len(rows_stop)}. "
+            f"На {srv_label} всего {total} {('контейнер' if (total % 10 == 1 and total % 100 != 11) else ('контейнера' if (2 <= total % 10 <= 4 and not 12 <= total % 100 <= 14) else 'контейнеров'))}: работают {len(rows_run)}, остановлены {len(rows_stop)}. "
             + ("Полный список отправил в Telegram." if (want_tg and not from_tg) else f"Основные: {names_preview}.")
         )
         out_c = _ok(speech, "docker_containers_list", cont=False)

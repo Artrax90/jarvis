@@ -115,7 +115,8 @@ def _try_quick_math(low: str) -> str | None:
         p = float(m_pct.group(1).replace(",", "."))
         base = float(m_pct.group(2).replace(",", "."))
         res = base * p / 100.0
-        return f"{_fmt_num_ru(p, 2)} процента от {_fmt_num_ru(base, 2)} — это {_fmt_num_ru(res, 2)}."
+        pw = _ru_plural(int(round(p)), "процент", "процента", "процентов") if abs(p - round(p)) < 1e-6 else "процента"
+        return f"{_fmt_num_ru(p, 2)} {pw} от {_fmt_num_ru(base, 2)} — это {_fmt_num_ru(res, 2)}."
 
     expr = low
     expr = re.sub(r"^(?:пожалуйста\s+|джарвис\s+)?(?:сколько\s+будет|сколько\s+получится|посчитай|вычисли)\s+", "", expr).strip(" .!?=")
@@ -197,7 +198,7 @@ async def _adjust_lights_brightness(scheduler, delta_pct: int) -> str:
                 {"entity_id": NIGHTLIGHT_ENTITY},
             )
             return "Основной свет сейчас выключен — включил тёплый ночник кольца."
-        return "Сейчас и так всё выключено — ярче уже некуда уменьшать."
+        return "Сейчас и так всё выключено — уменьшать нечего."
 
     changed = 0
     for st in active_lights[:6]:
@@ -257,16 +258,16 @@ async def handle_smart_speaker_skill(
         return {"speech": f"{', '.join(parts)}. {adv}", "route": "skill_stuffy"}
 
     # 2. Contextual: "мне темно / слишком ярко / посветлее / приглуши свет"
-    if re.search(r"\b(?:мне\s+темно|слишком\s+темно|очень\s+темно|сделай\s+посветлее|сделай\s+поярче|поярче)\b", low):
+    if not re.search(r"\b(?:диспле\w*|экран\w*)\b", low) and re.search(r"\b(?:мне\s+темно|слишком\s+темно|очень\s+темно|сделай\s+посветлее|сделай\s+поярче|поярче)\b", low):
         sp = await _adjust_lights_brightness(scheduler, +30)
         return {"speech": sp, "route": "skill_brightness_up"}
-    if re.search(r"\b(?:слишком\s+ярко|очень\s+ярко|слепит|режет\s+глаза|приглуши\s+свет|сделай\s+потемнее|потемнее)\b", low):
+    if not re.search(r"\b(?:диспле\w*|экран\w*)\b", low) and re.search(r"\b(?:слишком\s+ярко|очень\s+ярко|слепит|режет\s+глаза|приглуши\s+свет|сделай\s+потемнее|потемнее)\b", low):
         sp = await _adjust_lights_brightness(scheduler, -30)
         return {"speech": sp, "route": "skill_brightness_down"}
 
     # 2b. Speaker Display Brightness ("яркость дисплея 30", "приглуши экран", "погаси дисплей", "верни яркость экрана")
     if re.search(r"\b(?:диспле\w*|экран\w*)\b", low) and re.search(
-        r"\b(?:ярк\w*|приглуш\w*|убав\w*|уменьш\w*|потемне\w*|прибав\w*|увелич\w*|погас\w*|выключ\w*|включ\w*|верн\w*)\b",
+        r"\b(?:ярк\w*|поярч\w*|посветл\w*|приглуш\w*|убав\w*|уменьш\w*|потемне\w*|прибав\w*|увелич\w*|погас\w*|выключ\w*|включ\w*|верн\w*|ночн\w*)\b",
         low,
     ):
         disp_eid = "number.dzharvis_kolonka_test_iarkost_displeia"
@@ -278,12 +279,12 @@ async def handle_smart_speaker_skill(
         if re.search(r"\b(?:погас\w*|выключ\w*)\b", low):
             await scheduler._ha_post("/api/services/number/set_value", {"entity_id": disp_eid, "value": 0})
             return {"speech": "Дисплей погасил.", "route": "skill_display_brightness"}
+        if re.search(r"\b(?:приглуш\w*|убав\w*|уменьш\w*|потемне\w*|ночн\w*)\b", low):
+            await scheduler._ha_post("/api/services/number/set_value", {"entity_id": disp_eid, "value": 25})
+            return {"speech": "Приглушил дисплей до 25 процентов.", "route": "skill_display_brightness"}
         if re.search(r"\b(?:включ\w*|верн\w*|максим\w*|полн\w*)\b", low):
             await scheduler._ha_post("/api/services/number/set_value", {"entity_id": disp_eid, "value": 100})
             return {"speech": "Вернул яркость дисплея на 100 процентов.", "route": "skill_display_brightness"}
-        if re.search(r"\b(?:приглуш\w*|убав\w*|уменьш\w*|потемне\w*)\b", low):
-            await scheduler._ha_post("/api/services/number/set_value", {"entity_id": disp_eid, "value": 25})
-            return {"speech": "Приглушил дисплей до 25 процентов.", "route": "skill_display_brightness"}
         if re.search(r"\b(?:прибав\w*|увелич\w*|поярч\w*|посветле\w*)\b", low):
             await scheduler._ha_post("/api/services/number/set_value", {"entity_id": disp_eid, "value": 100})
             return {"speech": "Сделал дисплей ярче — 100 процентов.", "route": "skill_display_brightness"}
@@ -411,7 +412,7 @@ async def handle_smart_speaker_skill(
         db.set_setting("dnd_manual", "1")
         db.set_setting("focus_until_ts", str(time.time() + 90 * 60))
         await scheduler.sync_quiet_wake(True)
-        asyncio.create_task(scheduler._ha_post("/api/services/esphome/esp32_s3_jarvis_test_set_display_mood", {"mood": "focus", "duration_sec": 5400}))
+        asyncio.create_task(scheduler.sync_display_mode_mood(force=True))
         return {"speech": "Протокол тишины активирован на полтора часа: режим «Не беспокоить» и тихий отклик включены. Удачной работы, сэр.", "route": "skill_protocol_focus"}
 
     # 11. Tony Stark: "к нам гости / режим гостей"
@@ -419,12 +420,18 @@ async def handle_smart_speaker_skill(
         db.set_setting("guest_mode_until_ts", str(time.time() + 3 * 3600))
         db.set_setting("dnd_manual", "0")
         await scheduler._ha_post("/api/services/switch/turn_on", {"entity_id": NIGHTLIGHT_ENTITY})
-        asyncio.create_task(scheduler._ha_post("/api/services/esphome/esp32_s3_jarvis_test_set_display_mood", {"mood": "happy", "duration_sec": 60}))
+        asyncio.create_task(scheduler.sync_display_mode_mood(force=True))
         return {"speech": "Режим гостей включён на три часа: строгая проверка голоса ослаблена, подсветка активирована. Хорошего вечера, сэр.", "route": "skill_guest_mode"}
+
+    if re.search(r"\b(?:выключ\w*|отключ\w*)\s+режим\s+гост\w*|\bгости\s+ушли\b", low):
+        db.set_setting("guest_mode_until_ts", "0")
+        asyncio.create_task(scheduler.sync_display_mode_mood(force=True))
+        return {"speech": "Режим гостей выключен, вернул обычную защиту голоса.", "route": "skill_guest_off"}
 
     # 12. Tony Stark: "самоуничтожение" (fun theatrical response!)
     if re.search(r"\b(?:самоуничтожен\w*|протокол\s+самоуничтожения)\b", low):
         asyncio.create_task(_play_self_destruct_flash(scheduler))
+        scheduler._display_mood_hold_until = time.time() + 13.0
         asyncio.create_task(scheduler._ha_post("/api/services/esphome/esp32_s3_jarvis_test_set_display_mood", {"mood": "alert", "duration_sec": 12}))
         return {
             "speech": "Принято. Активация протокола самоуничтожения. Пять... четыре... три... два... один... Шучу, сэр. Не буду же я портить такой красивый корпус из ореха.",

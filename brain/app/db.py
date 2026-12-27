@@ -358,6 +358,20 @@ class JarvisDB:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS covered_topics (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    topic TEXT NOT NULL,
+                    norm_key TEXT NOT NULL UNIQUE,
+                    summary TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT 'fact',
+                    hits INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS parts_inventory (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL,
@@ -2134,3 +2148,76 @@ class JarvisDB:
             else:
                 rows = self._conn.execute("SELECT service, username, url, updated_at FROM infra_creds ORDER BY updated_at DESC").fetchall()
             return [dict(r) for r in rows]
+
+    # --- Persistent covered topics (prevent repeating facts/stories unless user asks) ---
+    @staticmethod
+    def _topic_norm_key(topic: str) -> str:
+        t = re.sub(r"[^\w\sа-яёa-z0-9]", " ", (topic or "").lower().replace("ё", "е"))
+        stop = {"это", "про", "как", "что", "для", "при", "или", "вот", "так", "один", "одна", "еще", "факт", "очень", "был", "была", "были", "самый", "самая", "расскажу", "мир", "мира"}
+        toks = [(w[:5] if (len(w) > 5 and re.search(r"[а-я]", w)) else w) for w in t.split() if len(w) >= 3 and w not in stop]
+        # deduplicate while preserving order
+        toks = list(dict.fromkeys(toks))[:8]
+        return " ".join(toks) if toks else " ".join(t.split()[:6])
+
+    def add_covered_topic(self, topic: str, summary: str = "", kind: str = "fact") -> int | None:
+        raw_t = " ".join(str(topic or "").strip().split())[:140]
+        if len(raw_t) < 4:
+            return None
+        nk = self._topic_norm_key(raw_t)
+        if not nk:
+            return None
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._lock:
+            row = self._conn.execute("SELECT id FROM covered_topics WHERE norm_key = ?", (nk,)).fetchone()
+            if row:
+                self._conn.execute(
+                    "UPDATE covered_topics SET hits = hits + 1, last_used_at = ?, summary = CASE WHEN ? != '' THEN ? ELSE summary END WHERE id = ?",
+                    (now_iso, summary[:280], summary[:280], int(row["id"])),
+                )
+                self._conn.commit()
+                return int(row["id"])
+            cur = self._conn.execute(
+                "INSERT INTO covered_topics (topic, norm_key, summary, kind, hits, created_at, last_used_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
+                (raw_t, nk, str(summary or "")[:280], str(kind or "fact")[:30], now_iso, now_iso),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_covered_topics(self, kind: str | None = None, limit: int = 200) -> list[dict]:
+        with self._lock:
+            if kind:
+                rows = self._conn.execute(
+                    "SELECT * FROM covered_topics WHERE kind = ? ORDER BY last_used_at DESC LIMIT ?",
+                    (kind, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM covered_topics ORDER BY last_used_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def is_topic_covered(self, text: str) -> bool:
+        nk = self._topic_norm_key(text)
+        if not nk:
+            return False
+        cand = set(nk.split())
+        if len(cand) < 2:
+            return False
+        with self._lock:
+            rows = self._conn.execute("SELECT norm_key FROM covered_topics").fetchall()
+        for r in rows:
+            existing = set(str(r["norm_key"] or "").split())
+            if not existing:
+                continue
+            ov = len(cand & existing) / max(1, min(len(cand), len(existing)))
+            if ov >= 0.50 and len(cand & existing) >= 2:
+                return True
+        return False
+
+    def clear_covered_topics(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM covered_topics")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+

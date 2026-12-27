@@ -115,6 +115,139 @@ tg_gateway = JarvisTelegramGateway(scheduler)
 vision_bridge = FrigateVisionBridge(db, scheduler)
 scheduler.vision_bridge = vision_bridge
 _tee_server = None
+_DS_SESSION: aiohttp.ClientSession | None = None
+_FACT_POOL: list[str] = []
+_FACT_SEEN: list[str] = []
+_FACT_REFILL_TASK: asyncio.Task | None = None
+
+
+def _get_ds_session() -> aiohttp.ClientSession:
+    global _DS_SESSION
+    if _DS_SESSION is None or _DS_SESSION.closed:
+        _DS_SESSION = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=16, keepalive_timeout=60, ttl_dns_cache=300)
+        )
+    return _DS_SESSION
+
+
+_WEATHER_RU_MAP = {
+    "clear-night": "ясно",
+    "cloudy": "пасмурно",
+    "exceptional": "непогода",
+    "fog": "туман",
+    "hail": "град",
+    "lightning": "гроза",
+    "lightning-rainy": "гроза с дождём",
+    "partlycloudy": "переменная облачность",
+    "pouring": "сильный дождь",
+    "rainy": "дождь",
+    "snowy": "снег",
+    "snowy-rainy": "снег с дождём",
+    "sunny": "солнечно",
+    "windy": "ветрено",
+    "windy-variant": "ветрено и облачно",
+}
+
+
+def _extract_short_topic(text: str) -> str:
+    t = re.sub(r"^\s*\[(?:warm|dry|soft|urgent|curious|cheerful)\]\s*", "", str(text or ""), flags=re.IGNORECASE).strip()
+    t = re.sub(r"(?i)^(?:хм+|ну+|что\s+ж|давайте|кстати|держите|принято|а\s+вот|хорошие\s+у\s+вас)[^.!?—–:]{0,45}[.,!…—–:]+\s*", "", t).strip()
+    # Grab first sentence/clause up to ~80 chars as readable topic label
+    part = re.split(r"(?<=[.!?])\s+|\s+[—–]\s+", t)[0].strip(" .,!?;:")
+    return part[:110] if len(part) >= 10 else t[:110]
+
+
+async def _fast_ha_weather() -> str | None:
+    sts = await scheduler._ha_get("/api/states") or []
+    w = next((s for s in sts if isinstance(s, dict) and str(s.get("entity_id", "")).startswith("weather.")), None)
+    if not w:
+        return None
+    cond_raw = str(w.get("state") or "").lower()
+    cond = _WEATHER_RU_MAP.get(cond_raw, cond_raw or "неизвестно")
+    attrs = w.get("attributes") or {}
+    temp = attrs.get("temperature")
+    wind = attrs.get("wind_speed")
+    hum = attrs.get("humidity")
+    if temp is None:
+        return None
+    ti = int(round(float(temp)))
+    # Feels-like wind chill approximation
+    feels = ti
+    try:
+        wk = float(wind or 0)
+        if ti <= 10 and wk >= 4.8:
+            feels = int(round(13.12 + 0.6215 * ti - 11.37 * (wk ** 0.16) + 0.3965 * ti * (wk ** 0.16)))
+    except Exception:
+        pass
+    def _gr(n: int) -> str:
+        a = abs(n)
+        if 11 <= (a % 100) <= 14:
+            return "градусов"
+        if a % 10 == 1:
+            return "градус"
+        if 2 <= (a % 10) <= 4:
+            return "градуса"
+        return "градусов"
+    feels_txt = f", ощущается как {feels} {_gr(feels)}" if feels != ti else ""
+    hum_txt = f", влажность {int(round(float(hum)))} процентов" if hum is not None and float(hum) >= 0 else ""
+    return f"За окном {cond}, {ti} {_gr(ti)}{feels_txt}{hum_txt}."
+
+
+async def _refill_fact_pool() -> None:
+    """Prefetch fresh short Russian facts in background so 'расскажи факт' returns in ~1ms."""
+    global _FACT_POOL, _FACT_SEEN
+    ds_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not ds_key or len(_FACT_POOL) >= 5:
+        return
+    try:
+        ds_url = os.environ.get("DEEPSEEK_URL", "https://api.deepseek.com/v1/chat/completions").strip()
+        ds_mod = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+        db_topics = [str(r.get("topic") or "").strip() for r in db.list_covered_topics(limit=80) if r.get("topic")]
+        avoid_list = list(dict.fromkeys(db_topics + _FACT_SEEN[-15:]))[:60]
+        avoid = "; ".join(avoid_list) if avoid_list else "нет"
+        prompt = (
+            "Придумай 5 РАЗНЫХ, малоизвестных, удивительных реальных фактов (наука, природа, история, космос, техника). "
+            "Без банальностей (не про Венеру, не про осьминога, не про банан, не про Эйфелеву башню). "
+            f"Не повторяй: {avoid}. "
+            "Каждый факт — 1–2 живые русские фразы (до 240 символов), без markdown и списков. "
+            'Верни ТОЛЬКО JSON: {"facts": ["...", "...", "...", "...", "..."]}'
+        )
+        sess = _get_ds_session()
+        async with sess.post(
+            ds_url,
+            json={
+                "model": ds_mod,
+                "messages": [{"role": "user", "content": prompt}],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.95,
+                "max_tokens": 700,
+            },
+            headers={"Authorization": f"Bearer {ds_key}", "Content-Type": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=15.0),
+        ) as r:
+            if r.status == 200:
+                j = await r.json()
+                raw = str((((j.get("choices") or [{}])[0]).get("message") or {}).get("content") or "")
+                arr = (json.loads(raw).get("facts") or []) if raw else []
+                for f_txt in arr:
+                    ft = str(f_txt or "").strip()
+                    if len(ft) >= 30 and ft not in _FACT_SEEN and not db.is_topic_covered(ft):
+                        _FACT_POOL.append(ft)
+                        _FACT_SEEN.append(ft)
+                if len(_FACT_SEEN) > 50:
+                    _FACT_SEEN = _FACT_SEEN[-50:]
+                _LOGGER.info("Fact pool refilled: %d ready", len(_FACT_POOL))
+    except Exception as e:
+        _LOGGER.debug("fact pool refill skipped: %s", e)
+
+
+def _schedule_fact_refill() -> None:
+    global _FACT_REFILL_TASK
+    if len(_FACT_POOL) < 4 and (_FACT_REFILL_TASK is None or _FACT_REFILL_TASK.done()):
+        try:
+            _FACT_REFILL_TASK = asyncio.get_running_loop().create_task(_refill_fact_pool())
+        except RuntimeError:
+            pass
 
 
 @asynccontextmanager
@@ -126,6 +259,8 @@ async def lifespan(app: FastAPI):
     tg_gateway.start()
     vision_bridge.start()
     asyncio.create_task(backfill_missing_embeddings(db))
+    _schedule_fact_refill()
+    asyncio.create_task(scheduler.sync_display_mode_mood(force=True))
     try:
         _tee_server = await start_wyoming_tee(
             WYOMING_LISTEN_PORT, WYOMING_UPSTREAM_HOST, WYOMING_UPSTREAM_PORT, tracker
@@ -136,6 +271,8 @@ async def lifespan(app: FastAPI):
     await vision_bridge.stop()
     await tg_gateway.stop()
     await scheduler.stop()
+    if _DS_SESSION is not None and not _DS_SESSION.closed:
+        await _DS_SESSION.close()
     if _tee_server:
         _tee_server.close()
         await _tee_server.wait_closed()
@@ -243,6 +380,8 @@ def _handle_alarms(text_low: str, sat: str, mp: str) -> str | None:
             pass
 
     if not has_alarm_word and not (is_correction and last_meta):
+        return None
+    if not is_correction and re.search(r"\b(?:не\s+(?:став\w*|включ\w*|завод\w*)|сколько\s+сто\w*|где\s+купить|кто\s+изобр[её]л|что\s+такое)\b", text_low):
         return None
 
     # 1. List alarms
@@ -390,8 +529,14 @@ def _handle_memory(text: str, text_low: str) -> str | None:
         return " ".join(parts) + "."
 
     # 3. Forget memory
-    if re.search(r"\b(забудь|удали\s+из\s+памяти|очисти\s+память)\b", text_low):
+    if re.search(r"\b(забудь|удали\s+(?:из\s+памяти|(?:всю\s+)?память)|очисти\s+(?:всю\s+)?память|сотри\s+(?:всю\s+)?память)\b", text_low):
         if re.search(r"\b(вс[её]|память)\b", text_low) and "про" not in text_low:
+            if not re.search(r"\b(?:подтвержда\w*|точно|уверен\w*)\b", text_low):
+                cur_cnt = len(db.list_memories()) if hasattr(db, "list_memories") else 0
+                return (
+                    f"Не буду стирать всю память случайно ({cur_cnt} {('запись' if (cur_cnt % 10 == 1 and cur_cnt % 100 != 11) else ('записи' if (2 <= cur_cnt % 10 <= 4 and not 12 <= cur_cnt % 100 <= 14) else 'записей'))}). "
+                    "Если точно хотите очистить всё — скажите «подтверждаю, очисти всю память»."
+                )
             cnt = db.delete_memories(None)
             return f"Память очищена, убрал записей: {cnt}."
         kw = re.sub(r"\b(забудь|удали|из\s+памяти|про|о|что|пожалуйста|джарвис)\b", " ", text_low)
@@ -483,6 +628,8 @@ async def _handle_night_mode(text_low: str) -> str | None:
             return f"Режим тишины выключил. За это время накопилось: {summary}."
         return "Режим тишины выключил, вернул обычный звук."
 
+    if re.search(r"\b(?:экран\w*|диспле\w*)\b", text_low):
+        return None
     # Temporary DND: "не беспокой меня 2 часа" / "до утра"
     dur = parse_duration_seconds(text_low)
     if dur:
@@ -641,6 +788,8 @@ def _handle_cinema_mode(text_low: str) -> tuple[str, str] | None:
         r"\b(режим\w*\s+(?:кино|сериал\w*)|кинорежим\w*|мы\s+смотрим\s+(?:фильм|кино|сериал\w*)|смотрим\s+(?:фильм|кино|сериал\w*))\b",
         text_low,
     ):
+        return None
+    if re.search(r"\b(?:не\s+включай|не\s+надо|не\s+запускай)\b", text_low):
         return None
     if re.search(r"\b(выключ\w*|отключ\w*|отмен\w*|закончили)\b", text_low):
         db.set_setting("cinema_mode", "0")
@@ -2301,8 +2450,27 @@ async def ingest_memory_api(req: MemoryIngestRequest) -> dict:
             on_saved_cb=lambda: scheduler.push_oled_toast("Запомнил!", 2800),
         )
     )
+    try:
+        ut_l = (req.user_text or "").lower().replace("ё", "е")
+        at_s = (req.assistant_text or "").strip()
+        if len(at_s) >= 65 and re.search(r"\b(?:факт\w*|давай\s+ещ[её]|уже\s+был\w*|расскаж\w*|интересн\w*|новост\w*)\b", ut_l):
+            _t_label = _extract_short_topic(at_s)
+            if _t_label:
+                db.add_covered_topic(_t_label, summary=at_s[:260], kind="fact")
+    except Exception:
+        pass
     return {"queued": True, "allow_extract": allow_extract}
 
+
+
+@app.get("/api/covered_topics")
+def api_list_covered_topics(limit: int = 100) -> dict:
+    return {"items": db.list_covered_topics(limit=limit)}
+
+
+@app.delete("/api/covered_topics")
+def api_clear_covered_topics() -> dict:
+    return {"deleted": db.clear_covered_topics()}
 
 @app.get("/memory/dump")
 def dump_memory_api() -> dict:
@@ -2797,6 +2965,12 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
                 )
             except Exception:
                 pass
+        if speech:
+            speech = re.sub(r"\s*[—–-]\s*датчик\s+`[^`]+`(?:\s+в\s+Home\s+Assistant)?", "", speech)
+            speech = re.sub(r"`?(?:sensor|binary_sensor|light|switch|climate|cover|number|input_boolean|media_player|automation|script)\.[a-z0-9_]+`?", "", speech)
+            speech = re.sub(r"\(\s*\)", "", speech)
+            speech = speech.replace("**", "").replace("__", "").replace("`", "")
+            speech = re.sub(r"\s{2,}", " ", speech).strip()
         return ProcessResponse(
             handled=handled,
             speech=speech,
@@ -2939,9 +3113,9 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
 
     if existing_voices and sp_role == "guest" and db.get_setting("guest_guard", "1") == "1":
         if re.search(
-            r"\b(ssh|логин\w*|парол\w*|секрет\w*|ключ\w*|"
-            r"(?:перезагруз|выключ|отключ|рестарт|останов|удал|сним|перенастро)\w*\s+(?:сервер\w*|хост\w*|охран\w*|правил\w*|рутин\w*|навык\w*|память)|"
-            r"(?:выключ|отключ|сним)\w*\s+охран\w*|удал\w*\s+(?:правил|рутин|навык|память))\b",
+            r"\b(ssh|логин\w*|парол\w*|секрет\w*|(?:api|апи|ssh)\s+ключ\w*|ключ\w*\s+(?:api|апи|ssh|доступ\w*)|"
+            r"(?:перезагруз|выключ|отключ|рестарт|останов|удал|сним|перенастро)\w*\s+(?:сервер\w*|хост\w*|контейнер\w*|докер\w*|docker|frigate|фригейт|охран\w*|правил\w*|рутин\w*|навык\w*|память)|"
+            r"(?:выключ|отключ|сним)\w*\s+охран\w*|удал\w*\s+(?:правил|рутин|навык|(?:всю\s+)?память)|(?:очист|сотр)\w*\s+(?:всю\s+)?память|забудь\s+вс[её])\b",
             t_clean,
         ):
             return _resp(handled=True, speech="Извините, эта команда доступна только владельцу.", route="guest_blocked", cont=False)
@@ -3002,8 +3176,12 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             r"закрой\s+глаза|открой\s+глаза|таймер\w*|будильник\w*|напомн\w*|заметк\w*|"
             r"(?:пришл|скин|отправ|вышл|перешл)\w*.*(?:фото\w*|снимок|кадр\w*|адрес|парол|список)|"
             r"посмотр\w*|глян\w*|кто\s+(?:в\s+кадре|там|перед)|что\s+ты\s+видишь|"
-            r"погод\w*|температур\w*|прогноз\w*|врем\w*|котор\w*\s+час|анекдот\w*|шутк\w*|новост\w*|курс\w*|дату|число|какой\s+день|"
+            r"погод\w*|ч[её]\s+(?:там|по)|давай\s+ещ[её]|уже\s+был\w*|температур\w*|прогноз\w*|врем\w*|котор\w*\s+час|анекдот\w*|шутк\w*|факт\w*|новост\w*|курс\w*|дату|число|какой\s+день|"
             r"расскаж\w*|подскаж\w*|скаж\w*|объясн\w*|посовету\w*|напомни\w*|"
+            r"режим\w*\s+(?:работы|тишины|гостей|самоуничтожен\w*|ночн\w*|фокус\w*|экрана|дисплея)|"
+            r"протокол\w*\s+\S+|самоуничтожен\w*|полн\w*\s+диагностик\w*|полн\w*\s+отчет\w*|проверь\s+все\s+систем\w*|"
+            r"душно|жарко|холодно|мне\s+темно|слишком\s+ярко|кто\s+дома|найди\s+(?:мой\s+)?телефон|"
+            r"не\s+(?:на|в)\s+\d|заказал\w*|приехал\w*|забудь\s+про|запомни\s+(?:этот\s+)?трек|штор\w*|открой\s+\S+|закрой\s+\S+|склад\w*|инвентар\w*|детал\w*|что\s+едет|что\s+заказано|потерял\s+телефон|смотрим\s+фильм|пришли\s+гости|гости\s+ушли|очень\s+темно|слишком\s+темно|темновато|очень\s+ярко|слепит|режет\s+глаза|что\s+с\s+воздухом|свежо\s+ли|проветри\w*|зябко|замерз|какое\s+давление|во\s+сколько\s+(?:сегодня\s+)?(?:рассвет|закат)|что\s+(?:сейчас\s+)?играет|что\s+за\s+песня|лайкни|были\s+ли\s+люди|пропорци\w*\s+воды|чем\s+заменить|какой\s+(?:трек|песн\w*)|яркость\s+(?:экран\w*|диспле\w*)|экран\w*\s+(?:поярче|потемнее|ночн\w*)|"
             r"я\s+дома|мы\s+дома|я\s+приш[ее]л|я\s+вернулс\w*|я\s+ухожу|спокойной\s+ночи|добр\w+\s+(?:утро|день|вечер)|спасибо|благодарю)\b",
             _t_norm_addr,
         )
@@ -3034,6 +3212,13 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         and "джарвис" not in _t_norm_addr
         and len(t_clean) >= 4
         and (req.is_follow_up or req.has_active_media or req.tv_on or cinema_active)
+        and not (
+            req.is_follow_up
+            and not req.tv_on
+            and not req.has_active_media
+            and not cinema_active
+            and re.search(r"\b(?:а\s+завтра|а\s+почему|а\s+проще|а\s+сколько|а\s+если|еще\s+один|повтори|подробнее|не\s+понял|да\s+включи)\b", _t_norm_addr)
+        )
         and not re.match(r"^(?:привет|здравствуй|добр\w+|как\s+дела|что\s+нового|помоги|скажи|подскажи|расскажи|найди|поищи|сколько|когда|какая|какой|какие|где|кто|почему|зачем|что\s+такое|переведи)\b", _t_norm_addr)
     ):
         try:
@@ -3052,7 +3237,8 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             if _ds_key:
                 _ds_url = os.environ.get("DEEPSEEK_URL", "https://api.deepseek.com/v1/chat/completions").strip()
                 _ds_mod = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat"
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2.5)) as _ds_s:
+                _ds_s = _get_ds_session()
+                if True:
                     async with _ds_s.post(
                         _ds_url,
                         json={
@@ -3060,9 +3246,10 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
                             "messages": [{"role": "user", "content": _addr_prompt}],
                             "response_format": {"type": "json_object"},
                             "temperature": 0.0,
-                            "max_tokens": 20,
+                            "max_tokens": 12,
                         },
                         headers={"Authorization": f"Bearer {_ds_key}", "Content-Type": "application/json"},
+                        timeout=aiohttp.ClientTimeout(total=1.8),
                     ) as _ds_r:
                         if _ds_r.status == 200:
                             _ds_j = await _ds_r.json()
@@ -3080,6 +3267,8 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             return _resp(handled=True, speech="", silent_close=True, cont=False)
         if NOISE_FILLER_RE.match(t_clean) or (len(t_clean) <= 2):
             return _resp(handled=True, speech="", silent_close=True, cont=False)
+    elif not req.tv_on and not req.has_active_media and re.fullmatch(r"(?:угу|ага|ок|окей|ладно|ясно|понятно|понял|хорошо)[.!?]*", t_clean):
+        return _resp(handled=True, speech="На связи, сэр.", cont=False, route="fast_ack")
     elif len(t_clean) <= 2 or re.fullmatch(r"(?:и|а|ну|э|эм|в|на|по|к|с|у|о|не)[!?.]*", t_clean):
         if not _is_explicit_stop_phrase(t_clean):
             return _resp(
@@ -3146,11 +3335,13 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
 
     night_resp = await _handle_night_mode(t_clean)
     if night_resp is not None:
+        asyncio.create_task(scheduler.sync_display_mode_mood(force=True))
         return _resp(handled=True, speech=night_resp, cont=follow_up_active)
 
     cinema_res = _handle_cinema_mode(t_clean)
     if cinema_res is not None:
         asyncio.create_task(scheduler._tick_adaptive_wake(time.time(), force=True))
+        asyncio.create_task(scheduler.sync_display_mode_mood(force=True))
         return _resp(handled=True, speech=cinema_res[0], cont=False, cinema_action=cinema_res[1])
 
     focus_res = _handle_focus_mode(t_clean, sat, mp)
@@ -3321,6 +3512,8 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
                 cont=False,
                 route="ring_nightlight_for",
             )
+        if re.search(r"\b(?:прекрати|перестань|не)\s+(?:включа\w*|зажига\w*)\b", t_clean):
+            return _resp(handled=True, speech="Хорошо, ночник не включаю.", cont=False, route="ring_nightlight_noop")
         if _nl_is_off:
             await scheduler._ha_post("/api/services/switch/turn_off", {"entity_id": _nl_eid})
             return _resp(handled=True, speech="Выключил режим ночника.", cont=False, route="ring_nightlight_off")
@@ -3329,18 +3522,24 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
 
     # 4f2. Room Climate / SCD41 Air Quality (CO2, room temperature, room humidity)
     _aq_norm = t_clean.replace("ё", "е")
-    _aq_is_air = bool(re.search(
-        r"\b(?:качеств\w*\s+воздух\w*|воздух\w*\s+в\s+комнат\w*|что\s+с\s+воздух\w*|как\w*\s+воздух\w*|душно\s+ли|свежо\s+ли|пора\s+ли\s+проветри\w*|нужно\s+ли\s+проветри\w*|co2|со2|цо2|углекисл\w*\s+газ\w*)\b",
-        _aq_norm,
-    ))
+    _aq_is_air = bool(
+        re.search(
+            r"\b(?:качеств\w*\s+воздух\w*|воздух\w*\s+в\s+комнат\w*|что\s+с\s+воздух\w*|как\w*\s+воздух\w*|душно\s+ли|свежо\s+ли|пора\s+ли\s+проветри\w*|нужно\s+ли\s+проветри\w*|co2|со2|цо2|углекисл\w*\s+газ\w*)\b",
+            _aq_norm,
+        )
+        and not re.search(r"\b(?:норм\w*|оптимальн\w*|должн\w*|что\s+такое|почему|зачем|в\s+офисе|в\s+машин\w*|на\s+улиц\w*)\b", _aq_norm)
+    )
     _aq_is_temp_room = bool(re.search(
         r"\b(?:температур\w*\s+(?:в\s+комнат\w*|дома|в\s+спальн\w*|в\s+квартир\w*|тут|здесь)|сколько\s+градусов\s+(?:в\s+комнат\w*|дома|в\s+спальн\w*|в\s+квартир\w*|тут|здесь))\b",
         _aq_norm,
     ))
-    _aq_is_hum_room = bool(re.search(
-        r"\b(?:влажност\w*(?:\s+в\s+комнат\w*|\s+дома|\s+воздух\w*|\s+тут|\s+здесь)?)\b",
-        _aq_norm,
-    ))
+    _aq_is_hum_room = bool(
+        re.search(
+            r"\b(?:влажност\w*(?:\s+в\s+комнат\w*|\s+дома|\s+воздух\w*|\s+тут|\s+здесь)?)\b",
+            _aq_norm,
+        )
+        and not re.search(r"\b(?:норм\w*|должн\w*|оптимальн\w*|рекоменд\w*|почему|зачем|что\s+такое|как\s+устроен\w*|на\s+улиц\w*|за\s+окном|для\s+дерев\w*|для\s+гитар\w*|для\s+человек\w*)\b", _aq_norm)
+    )
     if _aq_is_air or _aq_is_temp_room or _aq_is_hum_room:
         _co2_d = await scheduler._ha_get("/api/states/sensor.dzharvis_kolonka_test_co2_v_komnate") or {}
         _tmp_d = await scheduler._ha_get("/api/states/sensor.dzharvis_kolonka_test_temperatura_v_komnate") or {}
@@ -3427,7 +3626,7 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
     # 4f3. Presence / Motion / Distance via HLK-LD2410 mmWave Radar
     _rd_norm = t_clean.replace("ё", "е")
     _rd_is_presence = bool(re.search(
-        r"\b(?:датчик\w*\s+(?:присутств\w*|движен\w*)|что\s+(?:показывает|говорит|видит)\s+радар\w*|что\s+(?:по|с)\s+радар\w*|есть\s+(?:ли\s+)?кто(?:\-нибудь|\s+нибудь)?\s+(?:в\s+комнат\w*|дома|рядом|тут|здесь)|кто(?:\-нибудь|\s+нибудь)?\s+(?:есть\s+)?в\s+комнат\w*|видишь\s+(?:ли\s+)?(?:меня|кого(?:\-нибудь)?)\s+по\s+радар\w*|как\w*\s+расстояни\w*(?:\s+до\s+меня|\s+по\s+радар\w*|\s+от\s+колонк\w*)?|на\s+каком\s+(?:я\s+)?расстояни\w*|далеко\s+ли\s+я)\b",
+        r"\b(?:датчик\w*\s+(?:присутств\w*|движен\w*)|что\s+(?:показывает|говорит|видит)\s+радар\w*|что\s+(?:по|с)\s+радар\w*|есть\s+(?:ли\s+)?кто(?:\-нибудь|\s+нибудь)?\s+(?:в\s+комнат\w*|дома|рядом|тут|здесь)|кто(?:\-нибудь|\s+нибудь)?\s+(?:есть\s+)?в\s+комнат\w*|видишь\s+(?:ли\s+)?(?:меня|кого(?:\-нибудь)?)\s+по\s+радар\w*|как\w*\s+расстояни\w*\s+(?:до\s+меня|до\s+человек\w*|до\s+цел\w*|по\s+радар\w*|от\s+колонк\w*)|на\s+каком\s+(?:я\s+)?расстояни\w*|далеко\s+ли\s+я)\b",
         _rd_norm,
     ))
     if _rd_is_presence:
@@ -3460,7 +3659,14 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         _is_stl  = _rd_on(_r_stl)
         _cm_gen  = _rd_cm(_r_dist)
         _cm_stl  = _rd_cm(_r_sdst)
-        _is_dist_q = bool(re.search(r"\b(?:расстояни\w*|далеко\s+ли)\b", _rd_norm))
+        _is_dist_q = bool(
+            re.search(r"\b(?:расстояни\w*|далеко\s+ли)\b", _rd_norm)
+            and (
+                re.search(r"\b(?:радар\w*|датчик\w*|цел\w*|колонк\w*|до\s+меня|до\s+человек\w*|в\s+комнат\w*|передо\s+мной|перед\s+собой)\b", _rd_norm)
+                or re.fullmatch(r"(?:джарвис\s+)?(?:какое\s+)?расстояни\w*", _rd_norm.strip(" .!?"))
+            )
+            and not re.search(r"\bдо\s+(?:лун\w*|солнц\w*|марс\w*|венер\w*|юпитер\w*|звезд\w*|земл\w*|москв\w*|питер\w*|санкт|работ\w*|дом\w*|магазин\w*|аэропорт\w*|метро)\b", _rd_norm)
+        )
         if _is_dist_q:
             if _is_pres and _cm_gen is not None and _cm_gen > 0:
                 return _resp(
@@ -3498,6 +3704,35 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             cont=follow_up_active,
             route="radar_empty",
         )
+
+    # 4f3b. Instant 0ms bare acks (avoid 5-6s LLM roundtrip for "угу", "ага", "ок") & prefetched facts
+    if not req.tv_on and not req.has_active_media and re.fullmatch(r"(?:угу|ага|ок|окей|ладно|ясно|понятно|понял|хорошо)[.!?]*", t_clean):
+        return _resp(handled=True, speech="На связи, сэр.", cont=False, route="fast_ack")
+    # Fast colloquial weather ("чё там с погодой", "что по погоде", "как там на улице")
+    if re.search(r"\b(?:ч[её]|что|как)\s+(?:там\s+|сейчас\s+)?(?:с|по)\s+погод\w*\b|\bкак\s+там\s+(?:погода|на\s+улице)\b", t_clean) and not re.search(r"\b(?:завтра|недел|в\s+[а-яё]+е)\b", t_clean):
+        _w_sp = await _fast_ha_weather()
+        if _w_sp:
+            return _resp(handled=True, speech=_w_sp, cont=follow_up_active, route="fast_weather")
+
+    # Fast unseen facts from DB-deduplicated background pool + "давай ещё" / "этот факт уже был"
+    _wants_fact = bool(re.search(r"\b(?:расскажи|скажи|дай|хочу|ещ[её](?:\s+один)?)\s+(?:(?:ещ[её]|нов\w*|друг\w*|какой[-\s]?нибудь|интересн\w*|удивительн\w*|крут\w*)\s+)*факт\b", t_clean))
+    _wants_more_fact = bool(
+        re.search(r"\b(?:этот\s+факт\s+уже\s+был|такой\s+факт\s+уже\s+был|уже\s+было|другой\s+факт|ещ[её]\s+факт)\b", t_clean)
+        or (
+            re.search(r"\b(?:давай\s+ещ[её]|ещ[её]\s+давай|ещ[её]\s+один)\b", t_clean)
+            and any(db.is_topic_covered(tr.get("text", "")) or "факт" in tr.get("text", "").lower() for tr in db.get_recent_turns(max_age_sec=180.0, limit=3))
+        )
+    )
+    if _wants_fact or _wants_more_fact:
+        while _FACT_POOL:
+            _ft = _FACT_POOL.pop(0)
+            if db.is_topic_covered(_ft):
+                continue
+            db.add_covered_topic(_extract_short_topic(_ft), summary=_ft[:260], kind="fact")
+            _schedule_fact_refill()
+            prefix = "Прошу прощения за повтор — вот новый факт. " if "уже был" in t_clean else ""
+            return _resp(handled=True, speech=prefix + _ft, cont=follow_up_active, route="fast_fact_pool")
+        _schedule_fact_refill()
 
     # 4f4. Built-in Smart Speaker Skills (contextual, everyday, conditional, Tony Stark modes, full diagnostics)
     _ss_res = await handle_smart_speaker_skill(req.raw_text or req.text, t_clean, db, scheduler, sat, mp)
@@ -3760,6 +3995,13 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
             route="smart_turn_incomplete",
         )
 
+    _user_asks_repeat = bool(re.search(r"\b(?:повтори|ещ[её]\s+про|подробнее\s+про|снова\s+про|опять\s+про|напомни\s+про|продолжи\s+про)\b", t_clean))
+    if not _user_asks_repeat:
+        _cov_rows = db.list_covered_topics(limit=35)
+        if _cov_rows:
+            _cov_str = "; ".join(str(r.get("topic") or "")[:65] for r in _cov_rows if r.get("topic"))
+            if _cov_str:
+                br_bits.append(f"уже рассказанные темы (НЕ повторяй их, пока пользователь сам не попросит): {_cov_str}")
     br_ctx = "; ".join(br_bits)
 
     recent = db.get_recent_turns(max_age_sec=7200.0, limit=8)

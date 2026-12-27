@@ -367,7 +367,7 @@ async def handle_ada_voice_skill(raw_text: str, t_clean: str, db: JarvisDB) -> d
     # 6. Parts & Electronics Inventory ("запиши в инвентарь", "заказал", "приехали", "есть ли у меня", "что едет")
     m_inv_add = re.match(
         r"^(?:пожалуйста\s+|джарвис\s+)?(?:"
-        r"(?:запиши|добавь)\s+(?:в\s+)?(?:инвентар\w*|склад\w*|детал\w*)\s*[:,-]?\s*(.+)"
+        r"(?:запиши|добавь)\s+(?:(?:в|на)\s+)?(?:инвентар\w*|склад\w*|детал\w*)\s*[:,-]?\s*(.+)"
         r"|(заказал\w*|приехал\w*|пришл\w*|купил\w*)\s+(?:(?:нов(?:ый|ую|ое|ые))\s+)?(.+)"
         r")$",
         raw,
@@ -392,7 +392,14 @@ async def handle_ada_voice_skill(raw_text: str, t_clean: str, db: JarvisDB) -> d
                 item = db.add_part(name=part_name, qty=qty, location=loc, status=status)
                 st_txt = "отметил в заказах" if status == "ordered" else "добавил на склад"
                 loc_txt = f" (место: {loc})" if loc else ""
-                return {"speech": f"Готово, {st_txt}: {item['name']} — {item['qty']} шт.{loc_txt}.", "route": "skill_inventory_add"}
+                return {"speech": f"Готово, {st_txt}: {item['name']} — {item['qty']} шт{loc_txt}.", "route": "skill_inventory_add"}
+
+    if re.search(r"\b(?:что\s+(?:есть\s+)?на\s+складе(?:\s+детал\w*)?|список\s+деталей|покажи\s+склад(?:\s+детал\w*)?)\b", low) and hasattr(db, "list_parts"):
+        items = db.list_parts(status="stock")
+        if not items:
+            return {"speech": "На складе деталей пока пусто.", "route": "skill_inventory_list"}
+        summary = ", ".join(f"{it['name']} ({it['qty']} шт.)" for it in items[:8])
+        return {"speech": f"На складе сейчас: {summary}.", "route": "skill_inventory_list"}
 
     if re.search(r"\b(?:что\s+(?:едет|в\s+заказах|заказано)|какие\s+детали\s+едут|список\s+заказов\s+детал)\b", low) and hasattr(db, "list_parts"):
         items = db.list_parts(status="ordered")

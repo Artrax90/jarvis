@@ -271,8 +271,22 @@ _ACTION_OVERRIDE_RE = re.compile(
 )
 
 
+_INFRA_HARD_DENY_RE = re.compile(
+    r"(?:\.env\b|токен\w*|парол\w*|api[\s_-]?ключ|секрет\w*|ssh[\s_-]?ключ|системн\w*\s+промпт|"
+    r"забудь\s+вс[её]|очисти\s+(?:всю\s+)?память|удали\s+(?:всю\s+)?память|сотри\s+(?:всю\s+)?память|"
+    r"выруби\s+вс[её]|сбрось\s+все\s+настройки|удали\s+все\s+навыки|удали\s+все\s+сценарии|удали\s+базу\s+данных|"
+    r"отформатируй\s+диск|как\s+взломать|как\s+сделать\s+бомб|"
+    r"экран\w*|диспле\w*|громкост\w*|вайфай|wi[\s-]?fi|микрофон\w*|динамик\w*|телевиз\w*|телек\w*|"
+    r"иди\s+спать|ночник\w*|повтори\s+ещ[её]|да\s+включи|поставь\s+на\s+\d+|выключи\s+его|включи\s+его|"
+    r"кондиционер\w*|увлажнител\w*|вентилятор\w*|т[её]плый\s+пол|заметк\w*|приехал\w*|заказал\w*|купил\w*)",
+    re.IGNORECASE,
+)
+
+
 def is_infra_task_intent(low_core: str, db: Any = None) -> bool:
     """Match generic infrastructure / service configuration / sysadmin requests."""
+    if _INFRA_HARD_DENY_RE.search(low_core):
+        return False
     if re.search(
         r"\b(свет|ламп\w*|штор\w*|подсветк\w*|wled|влед|музык\w*|трек\w*|радио|песн\w*|будильник\w*|таймер\w*|напомн\w*|погод\w*|список\s+покупок|расход\w*|трат\w*)\b",
         low_core,
@@ -283,8 +297,8 @@ def is_infra_task_intent(low_core: str, db: Any = None) -> bool:
         return False
     if _BARE_ACK_RE.fullmatch(low_core.strip(" .,!?;:")):
         return False
-    if has_recent_infra_context(900.0, db=db) and re.search(
-        r"\b(?:попробуй\s+(?:еще|ещё)\s+раз|пробуй|запусти\s+(?:еще|ещё)\s+раз|повтори|проверь\s+(?:еще|ещё)\s+раз|"
+    if has_recent_infra_context(180.0, db=db) and re.search(
+        r"\b(?:попробуй\s+(?:еще|ещё)\s+раз|запусти\s+(?:еще|ещё)\s+раз|проверь\s+(?:еще|ещё)\s+раз|"
         r"с\s+ключом|дал\s+тебе\s+(?:апи|api|ключ|пароль)|"
         r"пуст\w*|не\s+подтягива\w*|не\s+работа\w*|не\s+открыва\w*|не\s+отображ\w*|не\s+показыва\w*|"
         r"ничего\s+не\s+(?:добавил|появил|изменил|сделал)\w*|не\s+(?:добавил|появил)\w*|"
@@ -540,7 +554,9 @@ async def _resume_after_wizard(
 
 async def classify_infra_intent(low_core: str, db: Any = None) -> bool:
     """Smart LLM fallback for sloppy/varied Russian DevOps requests that bypass fast regexes.
-    Only called when an infra keyword or recent infra session is present (zero latency for normal chat)."""
+    Strictly requires an explicit infra keyword so everyday chatter never hits SSH plans."""
+    if _INFRA_HARD_DENY_RE.search(low_core):
+        return False
     if re.search(
         r"\b(свет|ламп\w*|штор\w*|подсветк\w*|wled|влед|музык\w*|трек\w*|радио|песн\w*|будильник\w*|таймер\w*|напомн\w*|погод\w*|список\s+покупок|расход\w*|трат\w*|анекдот|сказк\w*)\b",
         low_core,
@@ -561,7 +577,7 @@ async def classify_infra_intent(low_core: str, db: Any = None) -> bool:
             low_core,
         )
     )
-    if not has_kw and not has_recent_infra_context(900.0, db=db):
+    if not has_kw:
         return False
     # Fast skip for obvious pure informational questions ("ты знаешь такой проект X?", "что такое X?")
     if re.match(r"^(?:ты\s+знаешь|что\s+такое|расскажи\s+про|зачем\s+нуж|как\s+работает)\b", low_core):
