@@ -98,7 +98,7 @@ _ENTITY_SYNONYMS: list[tuple[str, str, str]] = [
     (r"\b(?:градиент\w*)\b", "__GRADIENT_SCRIPT__", "градиент WLED"),
     (r"\b(?:ночник\w*)\b", "switch.wled_nightlight", "ночник WLED"),
     (r"\b(?:индикатор\w*(?:\s+шлюз\w*)?|подсветк\w*\s+шлюз\w*|ламп\w*\s+шлюз\w*)\b", "light.lumi_mgl03_09bc_indicator_light", "индикатор шлюза"),
-    (r"\b(?:wled|влед|дабл[\s-]?ю[\s-]?лед|светодиод\w*\s+подсветк\w*|светодиодк\w*)\b", "light.wled", "подсветку WLED"),
+    (r"\b(?:wled|влед|дабл[\s-]?ю[\s-]?лед|w[\s-]?led|w[\s-]?red|в[\s-]?ред|вэ[\s-]?лед|дубль[\s-]?ве[\s-]?лед|светодиод\w*\s+подсветк\w*|светодиодк\w*)\b", "light.wled", "подсветку WLED"),
     (r"\b(?:лент\w*|yeelight|илайт|йелайт|подсветк\w*)\b", "light.yeelight_stripe_0x0000000012a85e99", "ленту Yeelight"),
     (r"\b(?:филипс\w*|филлипс\w*|philips|ламп\w*\s+шар|умн\w*\s+ламп\w*|шар(?:ик)?)\b", "light.xiaomi_philips_smart_led_ball", "лампу шар Филипс"),
     (r"\b(?:потолок\w*|потолочн\w*(?:\s+(?:ламп\w*|свет\w*))?|lamp)\b", "light.philips_ceiling_d35f_light", "потолочную лампу"),
