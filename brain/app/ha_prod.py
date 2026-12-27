@@ -68,20 +68,59 @@ _CONTROLLABLE_DOMAINS = (
     "scene",
 )
 
-# Color names -> (RGB, human RU adjective) for lights
+# Color names -> (RGB, human RU adjective) for lights (more specific compound shades first!)
 _COLOR_RGB_MAP: dict[str, tuple[tuple[int, int, int], str]] = {
+    "темно-син": ((15, 40, 180), "тёмно-синий"),
+    "светло-зелен": ((120, 255, 130), "светло-зелёный"),
+    "ярко-красн": ((255, 15, 15), "ярко-красный"),
+    "нежно-розов": ((255, 160, 200), "нежно-розовый"),
+    "теплым бел": ((255, 210, 140), "тёплый белый"),
+    "холодным бел": ((220, 235, 255), "холодный белый"),
+    "нейтральным бел": ((255, 248, 235), "нейтральный белый"),
     "красн": ((255, 40, 40), "красный"),
     "син": ((40, 100, 255), "синий"),
     "голуб": ((40, 200, 255), "голубой"),
+    "лазур": ((0, 170, 255), "лазурный"),
     "бирюз": ((0, 220, 210), "бирюзовый"),
     "зелен": ((40, 220, 70), "зелёный"),
-    "жёлт": ((255, 220, 30), "жёлтый"),
+    "салатов": ((130, 245, 70), "салатовый"),
+    "изумруд": ((15, 190, 110), "изумрудный"),
     "желт": ((255, 220, 30), "жёлтый"),
+    "лимон": ((255, 245, 60), "лимонный"),
+    "янтар": ((255, 175, 20), "янтарный"),
+    "золот": ((255, 195, 40), "золотой"),
     "оранж": ((255, 130, 20), "оранжевый"),
     "фиолет": ((170, 50, 255), "фиолетовый"),
+    "пурпур": ((195, 30, 180), "пурпурный"),
+    "сиренев": ((195, 130, 255), "сиреневый"),
+    "лилов": ((185, 110, 225), "лиловый"),
+    "малин": ((220, 25, 95), "малиновый"),
+    "бордов": ((150, 15, 35), "бордовый"),
     "розов": ((255, 80, 170), "розовый"),
     "бел": ((255, 255, 255), "белый"),
 }
+
+_RU_PCT_WORDS: list[tuple[str, int]] = [
+    ("двадцать пять", 25),
+    ("девяносто", 90),
+    ("восемьдесят", 80),
+    ("семьдесят", 70),
+    ("шестьдесят", 60),
+    ("пятьдесят", 50),
+    ("половину", 50),
+    ("тридцать", 30),
+    ("двадцать", 20),
+    ("сорок", 40),
+    ("десять", 10),
+    ("сто", 100),
+]
+
+_RU_KELVIN_WORDS: list[tuple[str, int]] = [
+    ("шесть тысяч", 6000),
+    ("пять тысяч", 5000),
+    ("четыре тысячи", 4000),
+    ("три тысячи", 3000),
+]
 
 # Area synonyms -> canonical HA area names on prod HA
 _AREA_SYNONYMS: dict[str, list[str]] = {
@@ -98,12 +137,12 @@ _ENTITY_SYNONYMS: list[tuple[str, str, str]] = [
     # (regex pattern, entity_id, human RU label)
     (r"\b(?:клавиатур\w*|клав[ауеы])\b", "light.klaviatura", "подсветку клавиатуры"),
     (r"\b(?:градиент\w*)\b", "__GRADIENT_SCRIPT__", "градиент WLED"),
-    (r"\b(?:ночник\w*)\b", "switch.wled_nightlight", "ночник WLED"),
+    (r"\b(?:ночни(?:к|ч)\w*)\b", "switch.wled_nightlight", "ночник WLED"),
     (r"\b(?:индикатор\w*(?:\s+шлюз\w*)?|подсветк\w*\s+шлюз\w*|ламп\w*\s+шлюз\w*)\b", "light.lumi_mgl03_09bc_indicator_light", "индикатор шлюза"),
-    (r"\b(?:yeelight\s+plus|yeelink\s+strip\w*|лент\w*\s+(?:plus|плюс)|плюс\s+лент\w*)\b", "light.yeelink_strip2_f754_light", "ленту Yeelight Plus"),
+    (r"\b(?:(?:yeelight|елайт|илайт|йелайт|юлайт)\s+(?:plus|плюс)|yeelink\s+strip\w*|лент\w*\s+(?:plus|плюс)|плюс\s+лент\w*)\b", "light.yeelink_strip2_f754_light", "ленту Yeelight Plus"),
     (r"\b(?:филип\w*|филлипс\w*|philips|ламп\w*\s+шар|умн\w*\s+ламп\w*|шар(?:ик|а|у|е|ом)?)\b", "light.xiaomi_philips_smart_led_ball", "лампу шар Филипс"),
     (r"\b(?:потолочн\w*\s+ламп\w*|ламп\w*\s+над\s+головой|lamp)\b", "light.philips_ceiling_d35f_light", "лампу"),
-    (r"\b(?:потол(?:ок|к)\w*|потолочн\w*(?:\s+(?:свет\w*|подсветк\w*|лент\w*))?|wled|влед|вэлэд|вилед|дабл[\s-]?ю[\s-]?лед|w[\s-]?led|w[\s-]?red|в[\s-]?ред|вэ[\s-]?ред|ви[\s-]?ред|вэ[\s-]?лед|дубль[\s-]?ве[\s-]?лед|светодиод\w*(?:\s+подсветк\w*)?|светодиодк\w*)\b", "light.wled", "потолок"),
+    (r"\b(?:потол(?:ок|к)\w*|потолочн\w*(?:\s+(?:свет\w*|подсветк\w*|лент\w*))?|wled|влед|вэлэд|вилед|уилед|в\s+лед|дабл[\s-]?ю[\s-]?лед|w[\s-]?led|w[\s-]?red|в[\s-]?ред|вэ[\s-]?ред|ви[\s-]?ред|в[\s-]?лед|вэ[\s-]?лед|дубль[\s-]?ве[\s-]?лед|светодиод\w*(?:\s+подсветк\w*)?|светодиодк\w*)\b", "light.wled", "потолок"),
     (r"\b(?:лент\w*|yeelight|илайт|йелайт|елайт|юлайт|подсветк\w*)\b", "light.yeelight_stripe_0x0000000012a85e99", "ленту Yeelight"),
     (r"\b(?:(?:медиа)?плеер\w*\s+в\s+зале)\b", "media_player.zal", "медиаплеер в зале"),
     (r"\b(?:туалет\w*|сануз\w*|уборн\w*)\b", "__AREA_TOILET_LIGHT__", "свет в туалете"),
@@ -111,9 +150,9 @@ _ENTITY_SYNONYMS: list[tuple[str, str, str]] = [
     (r"\b(?:кондиционер\w*|конде[йяю]|кондишн\w*|конд[её]р\w*)\b", "switch.konditsioner", "кондиционер"),
     (r"\b(?:колонк\w*|акустик\w*|сабвуфер\w*|саб)\b", "switch.kolonki_2", "колонки"),
     (r"\b(?:розетк\w*\s+(?:тв|телевизор\w*)|tv[\s_]?plug)\b", "switch.tv_plug", "розетку телевизора"),
-    (r"\b(?:комп(?:ьютер)?\w*|artrax[\s-]?pc|пк)\b", "switch.artrax_pc_2", "компьютер Artrax-PC"),
+    (r"\b(?:комп(?:ьютер|ик)?\w*|artrax[\s-]?pc|артракс[\s-]?пк|пк)\b", "switch.artrax_pc_2", "компьютер Artrax-PC"),
     (r"\b(?:увлажнител\w*)\b", "humidifier.zhimi_ca4_4276_humidifier", "увлажнитель"),
-    (r"\b(?:валер\w*|пылесос\w*|робот[\s-]?пылесос\w*|пылик\w*)\b", "vacuum.ijai_v19_b227_robot_cleaner", "робот-пылесос Валера"),
+    (r"\b(?:валер(?:а|е|у|ы|ой|ом)?|пылесос\w*|робот[\s-]?пылесос\w*|пылик\w*)\b", "vacuum.ijai_v19_b227_robot_cleaner", "робот-пылесос Валера"),
     (r"\b(?:телевизор\w*|телик\w*|ящик\w*|плазм\w*|тв|самсунг\w*|samsung)\b", "media_player.spalnia_samsung_tv", "телевизор Samsung"),
     (r"\b(?:ламп\w*)\b", "__MAIN_LAMP__", "лампу"),
 ]
@@ -126,9 +165,14 @@ _GENERIC_STOP_TOKENS = {
 }
 
 _BLOCKED_NAME_RE = re.compile(
-    r"\b(?:nuc[\s_]?plug|нюк[\s_]?плаг|розетк\w*\s+нюк\w*|розетк\w*\s+сервер\w*|\bnuc\b|"
+    r"(?:0x70b3d52b60112df1|54ef442209bc_alarm_trigger|send_message_1|permit_join|pre_release|"
+    r"child_lock|physical_control_locked|do_not_disturb)|"
+    r"\b(?:nuc[\s_]?plug|нюк[\s_]?плаг|розетк\w*\s+(?:нюк\w*|сервер\w*)|питани\w*\s+(?:нюк\w*|nuc|сервер\w*)|"
+    r"обесточ\w*\s+(?:нюк\w*|nuc|сервер\w*)|\bnuc\b|\bнюк\w*\b|"
     r"alarm[\s_]?trigger|permit[\s_]?join|child[\s_]?lock|pre[\s_]?release|physical[\s_]?control[\s_]?lock\w*|"
-    r"zigbee2mqtt[\s_]?bridge)\b",
+    r"do[\s_]?not[\s_]?disturb|защит\w*\s+от\s+детей|блокировк\w*\s+от\s+детей|не\s+беспокоить|"
+    r"подключени\w*\s+нов\w*\s+устройств|тревог\w*\s+шлюз\w*|сирен\w*\s+шлюз\w*|синхронизаци\w*|"
+    r"zigbee2mqtt(?:\s+bridge)?|зигби|zigbee)\b",
     re.IGNORECASE,
 )
 
@@ -410,7 +454,10 @@ class ProdHAClient:
             matched = 0
             ng_matched = 0
             for t in toks:
-                hit = t in hay_tokens or (len(t) >= 4 and any(h.startswith(t[:4]) for h in hay_tokens))
+                hit = t in hay_tokens or (
+                    len(t) >= 5
+                    and any(len(h) >= 5 and h.startswith(t[:5]) and abs(len(h) - len(t)) <= 3 for h in hay_tokens)
+                )
                 if hit:
                     matched += 1
                     if t in non_generic:
@@ -447,30 +494,61 @@ class ProdHAClient:
         low = _norm(raw.strip(" .!?"))
         if not low:
             return None
-        low = re.sub(r"^(?:(?:джарвис|джалис|джервис|джарис|джавис|жарвис|jarvis|слушай|будь\s+добр|пожалуйста|а\s+ну[\s-]?ка|можешь|не\s+мог\s+бы\s+ты|помоги|нужно|надо|хочу|давай)[\s,]+)+", "", low).strip()
+        low = re.sub(
+            r"^(?:(?:привет|эй|слушай\s+друг|слушай|эм+|ээ+|ну[\s-]?ка|ну|короче|а|джарвис|джарвиз|джэрвис|джовис|джалис|джервис|джарис|джавис|жарвис|жарис|jarvis|будь\s+добр|будь\s+любезен|пожалуйста|плиз|быстро|срочно|немедленно|быстренько|по-братски|уже|наконец|можешь|не\s+мог\s+бы\s+ты|помоги|нужно|надо|хотелось\s+бы|хочу|давай)[\s,;:—–-]+)+",
+            "",
+            low,
+        ).strip()
+        low = re.sub(r"\s+(?:плиз|пожалуйста|быстренько|по-братски|срочно|немедленно|сейчас|уже|наконец)$", "", low).strip()
+        low = re.sub(r"^чтобы\s+ты\s+включил\b", "включи", low)
+        low = re.sub(r"^чтобы\s+ты\s+выключил\b", "выключи", low)
 
-        # Never intercept negative commands like "не включай свет", "не надо выключать лампу", "не отправляй валеру на базу"
-        if re.search(r"\b(?:не\s+(?:надо|стоит|нужно|просил\w*|хочу|трога\w*|включ\w*|выключ\w*|отключ\w*|зажиг\w*|гаси\w*|туши\w*|открыв\w*|закрыв\w*|запуск\w*|отправл\w*|переключ\w*|дела\w*|меня\w*)|прекрати\b|перестань\b|хватит\b)", low):
+        # Hard safety blocklist pre-check (also catches prompt-injection, raw entity_ids, Russian lock/DND descriptions)
+        if _BLOCKED_NAME_RE.search(low) and re.search(
+            r"\b(?:включ|выключ|отключ|отруб|выруб|переключ|запуст|разреш|обесточ|потуш|погас|нажм)\w*",
+            low,
+        ):
+            return {"handled": True, "speech": "Этим системным переключателем я не управляю голосом в целях безопасности.", "route": "prod_ha_blocked", "fx": None}
+
+        # Never intercept negative commands, exceptions ("кроме потолка", "но оставь лампу"), or reminders ("не забудь выключить")
+        if re.search(r"\b(?:не\s+(?:надо|стоит|нужно|просил\w*|хочу|трога\w*|забуд\w*|забывай\w*|смей\w*|включ\w*|выключ\w*|отключ\w*|зажиг\w*|гаси\w*|туши\w*|открыв\w*|закрыв\w*|запуск\w*|отправл\w*|переключ\w*|дела\w*|меня\w*)|только\s+не\b|ничего\s+не\b|без\s+включения|прекрати\b|перестань\b|хватит(?!\s+пылесос)|\bкроме\b|но\s+(?:остав\w*|не\s+трога\w*)|за\s+исключением\b)", low):
             return None
-        # Never intercept reminders/scheduled/conditional/duration commands ("через полтора часа", "в 7 утра", "по будням", "когда я уйду", "на полчаса")
-        if re.search(r"\b(?:напомн\w*|будильник\w*|через\s+(?:\d+|полчас\w*|полтор\w*|минут\w*|час\w*|сек\w*)|в\s+(?:\d{1,2}:\d{2}|\d{1,2}\s+(?:утра|вечера|ночи|дня|час\w*)|\d{1,2}$|полночь|полдень)|по\s+(?:будням|выходным|понедельникам|вторникам|средам|четвергам|пятницам|субботам|воскресеньям|утрам|вечерам|ночам)|на\s+(?:\d+\s*(?:сек\w*|минут\w*|час\w*)|полчас\w*|полтор\w*\s+час\w*|час\b|минут[уы]\b|ночь\b|весь\s+день|пару\s+(?:минут|часов))|завтра|каждый\s+день|если\s+|когда\s+(?:я\s+|мы\s+)?(?:уйду|уйд[её]м|приду|прид[её]м|проснусь|лягу|выйду|вернусь))\b", low):
+        # Never intercept reminders/scheduled/conditional/duration commands (digits AND spoken Russian numbers)
+        _nw = r"(?:\d+|одн[уо]|один|дв[еа]|три|четыре|пять|шесть|семь|восемь|девять|десять|пятнадцать|двадцать|тридцать|сорок|пятьдесят|полчас\w*|полтор\w*|пар[уы]|часок|полчасик\w*|минут\w*|час\w*|сек\w*)"
+        if re.search(rf"\b(?:напомн\w*|постав\w*\s+задач\w*|будильник\w*|через\s+{_nw}|в\s+(?:{_nw}\s+(?:утра|вечера|ночи|дня|час\w*)|\d{{1,2}}:\d{{2}}|\d{{1,2}}$|полночь|полдень)|по\s+(?:будням|выходным|понедельникам|вторникам|средам|четвергам|пятницам|субботам|воскресеньям|утрам|вечерам|ночам)|кажд(?:ое|ый|ую)\s+(?:утро|вечер|ночь|день)|на\s+(?:{_nw}\s*(?:сек\w*|минут\w*|час\w*)|полчас\w*|полтор\w*\s+час\w*|всю\s+ночь|ночь\b|весь\s+день|часок|полчасик\w*)|завтра|каждый\s+день|если\s+|как\s+только\s+|перед\s+сном|после\s+фильма|когда\s+(?:я\s+|мы\s+|ты\s+)?(?:уйду|уйд[её]м|приду|прид[её]м|проснусь|лягу|выйду|вернусь|буду\s+дома|стемнеет|закончится|включиш\w*|выключиш\w*|запустиш\w*)|(?:утром|днем|вечером|ночью)\s+(?:включи|выключи|отключи|погаси|потуши|зажги|запусти))\b", low):
             return None
-        # Never intercept past-tense statements ("я уже выключил свет", "кто запустил пылесос") or advisory/shopping questions
-        if re.search(r"\b(?:(?:я|он|она|они|мы)\s+(?:уже|сам|сама|вчера|раньше)\s+(?:включ|выключ|отключ|запуст)|кто\s+(?:выключил|включил|погасил|потушил|запустил|отправил|остановил|поставил|переключил|открыл|закрыл|поменял|врубил|вырубил|отрубил|отключил)|когда\s+(?:включится|выключится)|можно\s+ли|нужно\s+ли|стоит\s+ли|купи\w*|запиши\s+|в\s+магазине)\b", low):
+        # Never intercept past-tense/reported statements ("я уже выключил свет", "он пообещал выключить телевизор", "кто запустил пылесос") or advisory/shopping questions
+        if re.search(r"\b(?:(?:я|он|она|они|мы)\s+(?:уже|сам|сама|вчера|раньше|пообещал\w*|попросил\w*|сказал\w*)\s+(?:включ|выключ|отключ|запуст|погас|потуш)\w*|кто\s+(?:опять\s+)?(?:выключил|включил|погасил|потушил|запустил|отправил|остановил|поставил|переключил|открыл|закрыл|поменял|врубил|вырубил|отрубил|отключил)|разве\s+я\s+говорил|когда\s+(?:включится|выключится)|можно\s+ли|нужно\s+ли|стоит\s+ли|купи\w*|запиши\s+|в\s+магазине)\b", low):
             return None
 
         # Skip pure tech/server/DevOps/advisory questions or non-home homonyms
-        if re.search(r"\b(?:контейнер\w*|докер\w*|docker|сервер\w*|nginx|grafana|proxmox|ssh|git|бэкап\w*|навык\w*|скилл\w*|режим\s+(?:кино|фокус|тишин|гост|ночн|самоуничтож)|экран\w*\s+колонк|диспле\w*|громкост\w*\s+колонк|громкост\w*\s+джарвис|что\s+значит|что\s+такое|сколько\s+(?!(?:сейчас\s+)?(?:ламп\w*|светильник\w*|свет\w*)\b)|почему|зачем|как\s+(?:выбрать|подобрать|сделать\s+своими|купить|подключить|настроить|отремонтировать)|какую\s+лучше|какую\s+купить|совет\s+по|хоум\s+ассистант|уведомлен\w*)\b", low):
+        if re.search(
+            r"\b(?:контейнер\w*|докер\w*|docker|сервер\w*|nginx|нгинкс|grafana|графан\w*|proxmox|проксмокс|ssh|git|бэкап\w*|навык\w*|скилл\w*|режим\s+(?:кино|фокус|тишин|гост|ночн|самоуничтож|бог)|экран\w*\s+колонк|диспле\w*|громкост\w*\s+колонк|громкост\w*\s+джарвис|что\s+значит|что\s+такое|сколько\s+(?!(?:сейчас\s+)?(?:ламп\w*|светильник\w*|свет\w*|прибор\w*|процент\w*\s+заряд\w*)\b)|почему|зачем|как\s+(?:выбрать|подобрать|сделать\s+своими|купить|подключить|настроить|отремонтировать)|какую\s+лучше|какую\s+купить|совет\s+по|хоум\s+ассистант|home\s+assistant|уведомлен\w*|"
+            r"потолок\s+(?:зарплат|цен|расход)\w*|белить\s+потолок|(?:русск|экранн)\w*\s+клавиатур\w*|подсветк\w*\s+(?:экран|диспле|телефон|ноутбук)\w*|лент\w*\s+в\s+телеграм\w*|лампов\w*\s+звук|"
+            r"(?:колонк\w*\s+(?:в\s+машин\w*|на\s+улиц\w*)|комп(?:ьютер)?\w*\s+в\s+офис\w*|люстр\w*\s+на\s+чердак\w*)|"
+            r"(?:нетфликс|ютуб|фильм\w*|мультик\w*|звук|громкост\w*)\s+на\s+(?:телевизор\w*|тв|телик\w*)|"
+            r"(?:игр\w*|браузер\w*|стрим\w*|вентилятор\w*|корзин\w*)\s+на\s+(?:комп(?:ьютер)?\w*|пк))\b",
+            low,
+        ):
             return None
 
         # Mixed compound with non-HA or destructive action -> leave for higher/other router
-        if not _in_compound and re.search(r"\s+(?:и|а\s+также|а\s+еще|плюс|потом|затем)\s+(?:расскаж|постав\w*\s+таймер|напомн|добав|провер|запуст\w*\s+(?:таймер|бэкап)|сделай\s+(?:тише|громче)|включ\w*\s+(?:радио|музык|песн|трек)|удал\w*|очист\w*|сотр\w*|сброс\w*|забуд\w*|форматир\w*|перезагруз\w*\s+сервер|перезапуст\w*\s+сервер)", low):
+        if not _in_compound and re.search(r"\s+(?:и|а\s+также|а\s+еще|плюс|потом|затем)\s+(?:расскаж|скаж\w*\s+погод|покаж\w*\s+погод|отправ\w*\s+фото|постав\w*\s+(?:таймер|будильник)|напомн|добав|провер\w*\s+сервер|запуст\w*\s+(?:таймер|бэкап)|сделай\s+(?:тише|громче)|включ\w*\s+(?:радио|музык|песн|трек|дождь)|удал\w*|очист\w*|сотр\w*|сброс\w*|забуд\w*|форматир\w*|отформатир\w*|перезагруз\w*|перезапуст\w*\s+контейнер)", low):
             return None
 
-        # Compound multi-device commands: "выключи потолок и подсветку", "включи потолок, лампу и клавиатуру"
+        # Compound multi-device commands: "выключи потолок и подсветку", "потолок и лампу выключи", "выключи и потолок и лампу"
         if not _in_compound and ("," in low or re.search(r"\s+(?:и|а\s+также|а\s+еще|плюс|потом|затем)\s+", low)):
-            _VERB_RE = re.compile(r"^(включ(?:и|ить|им)?|выключ(?:и|ить|им)?|отключ(?:и|ить|им)?|потуши|погаси|зажги|подруби|вруби|выруби|отруби|переключи|открой|закрой)\b")
-            raw_parts = [p.strip(" ,.") for p in re.split(r"\s*(?:,|\s+(?:и|а\s+также|а\s+еще|плюс|потом|затем))\s*", low) if p.strip(" ,.")]
+            _VERB_RE = re.compile(r"^(включ(?:и(?:ть|те)?|им)?|выключ(?:и(?:ть|те)?|им)?|отключ(?:и(?:ть|те)?|им)?|потуши|погаси|зажги|подруби|вруби|выруби|отруби|переключи|открой|закрой)\b")
+            _TRAIL_VERB_RE = re.compile(r"\s+(включ(?:и|ить|им)?|выключ(?:и|ить|им)?|отключ(?:и|ить|им)?|потуши|погаси|зажги|подруби|вруби|выруби|отруби|переключи)$")
+            low_cmp = low
+            m_lead0 = _VERB_RE.match(low_cmp)
+            if m_lead0:
+                low_cmp = re.sub(rf"^({re.escape(m_lead0.group(1))})\s+и\s+", r"\1 ", low_cmp)
+            else:
+                m_tr = _TRAIL_VERB_RE.search(low_cmp)
+                if m_tr:
+                    low_cmp = f"{m_tr.group(1)} {low_cmp[:m_tr.start()].strip()}"
+            raw_parts = [p.strip(" ,.") for p in re.split(r"\s*(?:,|\s+(?:и|а\s+также|а\s+еще|плюс|потом|затем))\s*", low_cmp) if p.strip(" ,.")]
             if 2 <= len(raw_parts) <= 5:
                 m_lead = _VERB_RE.match(raw_parts[0])
                 if m_lead:
@@ -482,7 +560,7 @@ class ProdHAClient:
                         else:
                             norm_parts.append(pt)
                     def _looks_ha_part(p_txt: str) -> bool:
-                        if re.search(r"\b(?:таймер|будильник|напомн|музык|радио|песн|трек|погод|новост|факт|анекдот|сказк|истор|покупк|бэкап|сервер|тише|громче)\w*\b", p_txt):
+                        if re.search(r"\b(?:таймер|будильник|напомн|музык|радио|песн|трек|погод|новост|факт|анекдот|сказк|истор|покупк|бэкап|сервер|тише|громче|телеграм|фото|диск|контейнер)\w*\b", p_txt):
                             return False
                         if _BLOCKED_NAME_RE.search(p_txt):
                             return True
@@ -520,8 +598,8 @@ class ProdHAClient:
                             }
 
         # --- 1. STATUS / READ-ONLY QUERIES (checked BEFORE action verbs so "включён ли свет" never toggles!) ---
-        # Yes/no status check for a specific device: "включена ли лампа?", "работает ли кондиционер?", "горит ли подсветка?"
-        if re.search(r"\b(?:включ[её]н[аоы]?\s+ли|выключен[аоы]?\s+ли|горит\s+ли|работает\s+ли|я\s+выключил\s+свет|сколько\s+ламп\s+(?:сейчас\s+)?включ\w*)\b", low):
+        # Yes/no status check for a specific device: "включена ли лампа?", "работает ли кондиционер?", "а телевизор сейчас включён?"
+        if re.search(r"\b(?:включен[аоы]?\s+ли|выключен[аоы]?\s+ли|горит\s+ли|работает\s+ли|я\s+выключил\s+свет|сколько\s+ламп\s+(?:сейчас\s+)?включ\w*|на\s+базе\s*\?|убирается\s*\?)\b", low) or (re.search(r"\b(?:сейчас\s+)?(?:включен[аоы]?|выключен[аоы]?|работает|горит|на\s+базе|убирается)\s*\??$", low) and not re.search(r"\bне\s+(?:работает|горит|включается|выключается)\b", low) and re.search(r"^(?:а\s+)?\S", low) and not re.search(r"\b(?:что|какой|какие|где|кто|почему|зачем|сколько)\b", low)):
             states = await self.get_states()
             if not states:
                 return {"handled": True, "speech": "Не смог связаться с боевым Home Assistant.", "route": "prod_ha_err", "fx": None}
@@ -533,24 +611,24 @@ class ProdHAClient:
             q_eid = next((eid for pat, eid, _ in _ENTITY_SYNONYMS if re.search(pat, low)), None)
             if q_eid == "__MAIN_LAMP__":
                 q_eid = "light.philips_ceiling_d35f_light"
-            if q_eid and q_eid in self._states_by_id:
+            if q_eid and not q_eid.startswith("__") and q_eid in self._states_by_id:
                 st_o = self._states_by_id[q_eid]
                 nm = _friendly_ru(st_o)
                 st_v = str(st_o.get("state") or "")
-                st_ru = "включён/работает" if st_v in ("on", "playing", "cleaning") else (_fmt_vacuum_state(st_v) if q_eid.startswith("vacuum.") else "выключен")
+                st_ru = "не в сети" if st_v in ("unavailable", "unknown") else ("включён/работает" if st_v in ("on", "playing", "cleaning") else (_fmt_vacuum_state(st_v) if q_eid.startswith("vacuum.") else "выключен"))
                 return {"handled": True, "speech": f"{nm.capitalize()}: {st_ru}.", "route": "prod_ha_status", "fx": None}
 
-        # "какой свет сейчас включён?", "что сейчас горит?", "проверь свет дома", "есть ли включённый свет?"
+        # "какой свет сейчас включён?", "что сейчас горит?", "весь свет погашен?", "покажи статус света"
         if re.search(
             r"\b(?:"
             r"какой\s+свет\s+(?:сейчас\s+|остался\s+|еще\s+)?(?:включ\w*|горит)"
             r"|какие\s+(?:лампы|лампочк\w*)\s+(?:сейчас\s+|еще\s+)?(?:включ\w*|горят)"
-            r"|что\s+(?:сейчас\s+)?(?:осталось\s+)?(?:горит|включено)"
-            r"|горит\s+ли\s+свет|включен\s+ли\s+свет|свет\s+включен|проверь\s+свет"
-            r"|есть\s+ли\s+(?:сейчас\s+)?включенн\w*\s+(?:свет|ламп\w*)"
-            r"|(?:весь\s+ли\s+свет|все\s+ли\s+ламп\w*)\s+выключ\w*"
-            r"|сколько\s+(?:сейчас\s+)?(?:ламп\w*|светильник\w*)\s+(?:сейчас\s+)?(?:включ\w*|гор[ия]т)"
-            r"|(?:покажи|перечисли)\s+включенн\w*\s+(?:свет|ламп\w*)"
+            r"|что\s+(?:сейчас\s+)?(?:осталось\s+)?(?:горит|включено|работать)"
+            r"|горит\s+ли\s+свет|включен\s+ли\s+свет|не\s+остался\s+ли\s+включен\s+свет|свет\s+включен|проверь\s+(?:весь\s+)?(?:свет|все\s+лампы)"
+            r"|есть\s+ли\s+(?:сейчас\s+|что-?то\s+)?включенн\w*"
+            r"|(?:весь\s+ли\s+свет|все\s+ли\s+ламп\w*|вся\s+ли\s+техника)\s+(?:выключ\w*|погаш\w*)|все\s+ли\s+выключено|весь\s+свет\s+погашен"
+            r"|сколько\s+(?:сейчас\s+)?(?:ламп\w*|светильник\w*|прибор\w*)\s+(?:сейчас\s+)?(?:включ\w*|гор[ия]т)"
+            r"|(?:покажи|перечисли)\s+(?:статус\s+света|включенн\w*\s+(?:свет|ламп\w*))"
             r")\b",
             low,
         ):
@@ -566,7 +644,7 @@ class ProdHAClient:
             ]
             if not on_l:
                 return {"handled": True, "speech": "Сейчас весь свет в доме выключен.", "route": "prod_ha_status", "fx": None}
-            if re.search(r"\b(?:весь\s+ли\s+свет|все\s+ли\s+ламп\w*)\s+выключ\w*\b", low):
+            if re.search(r"\b(?:весь\s+ли\s+свет|все\s+ли\s+ламп\w*|вся\s+ли\s+техника)\s+выключ\w*\b|все\s+ли\s+выключено|весь\s+свет\s+погашен", low):
                 return {"handled": True, "speech": f"Нет, сейчас включено ({len(on_l)}): {', '.join(on_l)}.", "route": "prod_ha_status", "fx": None}
             return {"handled": True, "speech": f"Сейчас включено ({len(on_l)}): {', '.join(on_l)}.", "route": "prod_ha_status", "fx": None}
 
@@ -589,7 +667,7 @@ class ProdHAClient:
             return {"handled": True, "speech": f"Сейчас работают: {', '.join(active)}.", "route": "prod_ha_status", "fx": None}
 
         # Vacuum status (checked before generic entity status to include battery %)
-        if re.search(r"\b(?:где\s+(?:валер\w*|пылесос\w*)|статус\s+(?:валер\w*|пылесос\w*)|что\s+(?:делает|с)\s+(?:валер\w*|пылесос\w*)|заряд\s+(?:валер\w*|пылесос\w*))\b", low):
+        if re.search(r"\b(?:где\s+(?:сейчас\s+)?(?:валер(?:а|е|у|ы|ой|ом)?|робот[\s-]?пылесос\w*|пылесос\w*)|статус\s+(?:валер(?:а|е|у|ы|ой|ом)?|пылесос\w*)|что\s+(?:делает|с)\s+(?:валер(?:а|е|у|ы|ой|ом)?|пылесос\w*)|заряд\w*\s+(?:у\s+)?(?:валер(?:а|е|у|ы|ой|ом)?|пылесос\w*)|(?:валер(?:а|е|у|ы|ой|ом)?|пылесос\w*)\s+(?:на\s+базе|убирается))\b", low):
             await self.get_states()
             vac = self._states_by_id.get("vacuum.ijai_v19_b227_robot_cleaner")
             if not vac:
@@ -599,8 +677,8 @@ class ProdHAClient:
             bat_s = f", заряд {bat}%" if bat is not None else ""
             return {"handled": True, "speech": f"Пылесос Валера сейчас {st_ru}{bat_s}.", "route": "prod_ha_status", "fx": None}
 
-        # Generic entity status: "статус потолок", "статус кондиционер", "состояние лампы"
-        if re.search(r"\b(?:статус|состояние)\b", low):
+        # Generic entity status: "статус потолок", "состояние лампы", "проверь колонку", "как там телевизор?", "что с кондеем?"
+        if re.search(r"\b(?:статус|состояние|проверь|как\s+там|что\s+с)\b", low) and not re.search(r"\b(?:температур\w*|памят\w*|диск\w*|процессор\w*|загрузк\w*|скорост\w*)\b", low):
             states = await self.get_states()
             if not states:
                 return {"handled": True, "speech": "Не смог связаться с боевым Home Assistant.", "route": "prod_ha_err", "fx": None}
@@ -624,48 +702,61 @@ class ProdHAClient:
                 return {"handled": True, "speech": f"{nm.capitalize()}: {st_ru}.", "route": "prod_ha_status", "fx": None}
 
         # --- 2. VACUUM COMMANDS ---
-        if (re.search(r"\b(?:валер\w*|пылесос\w*|уборк\w*|пылик\w*|робот\w*)\b", low) and re.search(r"\b(?:запуст\w*|начн\w*|включ\w*|выключ\w*|отключ\w*|пропылесос\w*|уберись|на\s+баз\w*|на\s+зарядк\w*|заряжать\w*|домой|стоп|останов\w*|пауз\w*|хватит|верни)\b", low)) or re.search(r"\bпропылесос\w*\b", low):
+        if (re.search(r"\b(?:валер(?:а|е|у|ы|ой|ом)?|пылесос\w*|уборк\w*|пылик\w*|робот\w*)\b", low) and re.search(r"\b(?:запуст\w*|начн\w*|включ\w*|выключ\w*|отключ\w*|вруб\w*|подруб\w*|пропылесос\w*|уберись|на\s+баз\w*|на\s+зарядк\w*|заряжать\w*|домой|стоп|останов\w*|приостанов\w*|законч\w*|пауз\w*|хватит\s+пылесос\w*|хватит|верни)\b", low)) or re.search(r"\bпропылесос\w*\b", low):
             if sp_role == "guest":
                 return {"handled": True, "speech": "Управлять пылесосом может только владелец.", "route": "prod_ha_rbac", "fx": None}
             vac_eid = "vacuum.ijai_v19_b227_robot_cleaner"
             if re.search(r"\b(?:на\s+баз\w*|на\s+зарядк\w*|заряжать\w*|домой|верни)\b", low):
                 ok = await self.call_service("vacuum", "return_to_base", {"entity_id": vac_eid})
                 return {"handled": True, "speech": "Отправил Валеру на базу." if ok else "Не удалось отправить пылесос на базу.", "route": "prod_ha_vacuum", "fx": None}
-            if re.search(r"\b(?:пауз\w*)\b", low):
+            if re.search(r"\b(?:пауз\w*|приостанов\w*)\b", low):
                 ok = await self.call_service("vacuum", "pause", {"entity_id": vac_eid})
                 return {"handled": True, "speech": "Поставил Валеру на паузу." if ok else "Не удалось поставить пылесос на паузу.", "route": "prod_ha_vacuum", "fx": None}
-            if re.search(r"\b(?:стоп|останов\w*|выключ\w*|отключ\w*|хватит)\b", low):
+            if re.search(r"\b(?:стоп|останов\w*|законч\w*|выключ\w*|отключ\w*|хватит)\b", low):
                 ok = await self.call_service("vacuum", "stop", {"entity_id": vac_eid})
                 return {"handled": True, "speech": "Остановил Валеру." if ok else "Не удалось остановить пылесос.", "route": "prod_ha_vacuum", "fx": None}
             ok = await self.call_service("vacuum", "start", {"entity_id": vac_eid})
             return {"handled": True, "speech": "Запустил Валеру на уборку." if ok else "Не удалось запустить пылесос.", "route": "prod_ha_vacuum", "fx": None}
 
         # --- 3. ACTION VERB DETECTION (strict imperatives/polite infinitives; excludes participles & past tense!) ---
-        is_on = bool(re.search(r"\b(?:включ(?:и(?:ть|те)?|им|ай|ь)?|зажг(?:и|ите)|подруб(?:и|ите)|вруб(?:и|ите)|откро(?:й|йте)|прибав(?:ь|ьте)\s+света|подсвет\w*\s+вкл)\b", low))
-        is_off = bool(re.search(r"\b(?:выключ(?:и(?:ть|те)?|им|ай|ь)?|отключ(?:и(?:ть|те)?|им|ай)|потуш(?:и|ите)|погас(?:и|ите)|гаси(?:те)?|туши(?:те)?|закро(?:й|йте)|выруб(?:и|ите)|отруб(?:и|ите)|убер(?:и|ите)\s+(?:свет|ламп\w*|потол(?:ок|к)\w*|подсветк\w*))\b", low))
+        is_on = bool(re.search(r"\b(?:включ(?:и(?:ть|те)?|им|ай|ь)?(?:-ка)?|зажг(?:и|ите)|подруб(?:и|ите)(?:-ка)?|вруб(?:и|ите)(?:-ка)?|активиру(?:й|йте)|подда(?:й|йте)|прибав(?:ь|ьте)\s+света|подсвет\w*\s+вкл)\b", low))
+        is_off = bool(re.search(r"\b(?:выключ(?:и(?:ть|те)?|им|ай|ь)?(?:-ка)?|отключ(?:и(?:ть|те)?|им|ай)?(?:-ка)?|потуш(?:и|ите)(?:-ка)?|погас(?:и|ите)(?:-ка)?|гаси(?:те)?|туши(?:те)?|выруб(?:и|ите)(?:-ка)?|отруб(?:и|ите)(?:-ка)?|прибе(?:й|йте)|убер(?:и|ите)\s+(?:свет|ламп\w*|потол(?:ок|к)\w*|подсветк\w*))\b", low))
         is_toggle = bool(re.search(r"\b(?:переключ(?:и|ите)|щ[её]лкн(?:и|ите)|дерн(?:и|ите))\b", low))
 
-        # Brightness / Color / Color-temp (warm/cold/neutral/kelvin) adjustments
+        # Brightness / Color / Color-temp (warm/cold/neutral/kelvin) adjustments (digits + spoken RU numbers)
         bri_m = (
-            re.search(r"\bяркость\b.*?\b(\d{1,3})\s*(?:%|процент\w*)?", low)
-            or re.search(r"\b(?:на|до)\s+(\d{1,3})\s*(?:%|процент\w*)", low)
+            re.search(r"\bяркость\b.*?(-?\d{1,3})\s*(?:%|процент\w*)?", low)
+            or re.search(r"(-?\d{1,3})\s*(?:%|процент\w*)", low)
         )
+        bri_pct_override: int | None = None
+        if not bri_m:
+            for w_pct, v_pct in _RU_PCT_WORDS:
+                if re.search(rf"\b{w_pct}(?:\s+процент\w*)?\b", low) and re.search(r"\b(?:яркость|свет|потолок|ламп|лент|подсветк|yeelight|yeelink|шар|клавиатур)\w*", low):
+                    bri_pct_override = v_pct
+                    break
         wants_max = bool(re.search(r"\bна\s+(?:максимум|полную|полный|сотку)\b", low))
         wants_min = bool(re.search(r"\bна\s+(?:минимум|минималку)\b", low))
-        wants_brighter = bool(re.search(r"\b(?:поярче|ярче|светлее|прибав\w*\s+яркость|увелич\w*\s+яркость)\b", low))
-        wants_dimmer = bool(re.search(r"\b(?:потусклее|потемнее|тусклее|темнее|убав\w*\s+яркость|уменьш\w*\s+яркость)\b", low))
-        color_hit = next((val for stem, val in _COLOR_RGB_MAP.items() if re.search(rf"\b{stem}[а-я]*\b", low)), None)
+        wants_brighter = bool(re.search(r"\b(?:поярче|ярче|светлее|посветлее|прибав\w*\s+яркость|увелич\w*\s+яркость|подним\w*\s+яркость|подкрут\w*\s+яркость)\b", low))
+        wants_dimmer = bool(re.search(r"\b(?:потусклее|потемнее|тусклее|темнее|приглуш\w*|пригас\w*|убав\w*\s+яркость|уменьш\w*\s+яркость|скин\w*\s+яркость|опуст\w*\s+яркость|потише\s+свет)\b", low))
+        wants_reset_color = bool(re.search(r"\b(?:сброс\w*\s+цвет|верн\w*\s+(?:бел\w*|обычн\w*)\s+цвет)\b", low))
+        color_hit = ((255, 255, 255), "белый") if wants_reset_color else next((val for stem, val in _COLOR_RGB_MAP.items() if re.search(rf"\b{stem}[а-я]*\b", low)), None)
         color_rgb = color_hit[0] if color_hit else None
         color_name = color_hit[1] if color_hit else ""
         kelvin_m = re.search(r"\b([1-9]\d{3,4})(?:к|k|\s+(?:к|k|кельвин\w*))?\b", low)
+        kelvin_word_val: int | None = None
+        if not kelvin_m and "кельвин" in low:
+            for wk, vk in _RU_KELVIN_WORDS:
+                if wk in low:
+                    kelvin_word_val = vk
+                    break
         wants_warm = bool(re.search(r"\b(?:тепл\w*|потеплее|мягк\w*|уютн\w*|желтоват\w*)\b", low))
         wants_cold = bool(re.search(r"\b(?:холодн\w*|похолоднее|ледян\w*|дневн\w*|бодрящ\w*)\b", low))
         wants_neutral = bool(re.search(r"\b(?:нейтральн\w*|обычн\w*\s+(?:свет|цвет)|нормальн\w*\s+(?:свет|цвет)|стандартн\w*\s+(?:свет|цвет))\b", low))
         has_recent_light = bool(self._last_light_eid and (time.monotonic() - self._last_light_ts) < 120.0)
-        has_light_kw = bool(re.search(r"\b(?:свет|ламп|лент|подсветк|wled|влед|вэлэд|вилед|yeelight|yeelink|strip|plus|плюс|елайт|юлайт|клавиатур|клав[ауеы]|потолок|потолк|потолоч|шар|цвет|оттен|спектр|освещ|кельвин|к\b|k\b)", low))
-        has_adj_verb = bool(re.search(r"\b(?:сдела\w*|постав\w*|установ\w*|перекрас\w*|поменя\w*|дай|включ(?:и(?:ть|те)?|им|ай|ь)?|выключ(?:и(?:ть|те)?|им|ай|ь)?|скинь|убав\w*|прибав\w*|уменьш\w*|увелич\w*)\b", low))
+        has_light_kw = bool(re.search(r"\b(?:свет|ламп|лент|подсветк|wled|влед|вэлэд|вилед|уилед|yeelight|yeelink|strip|plus|плюс|елайт|илайт|йелайт|юлайт|клавиатур|клав[ауеы]|потолок|потолк|потолоч|шар|цвет|оттен|спектр|освещ|кельвин|к\b|k\b)", low))
+        has_adj_verb = bool(re.search(r"\b(?:сдела\w*|постав\w*|установ\w*|перекрас\w*|поменя\w*|дай|включ(?:и(?:ть|те)?|им|ай|ь)?|выключ(?:и(?:ть|те)?|им|ай|ь)?|скин\w*|убав\w*|прибав\w*|уменьш\w*|увелич\w*|приглуш\w*|пригас\w*|опуст\w*|подним\w*|подкрут\w*|сброс\w*|верн\w*)\b", low))
         _is_bare_adj_noun = bool(re.fullmatch(
-            r"(?:красн|син|голуб|бирюз|зелен|желт|оранж|фиолет|розов|бел)(?:ый|ая|ое|ые|ого|ой|ую|ых)\s+\S+",
+            r"(?:красн|син|голуб|бирюз|зелен|желт|оранж|фиолет|розов|бел|тепл|холодн|нейтральн|лазур|малин|бордов|салатов|изумруд|янтар|лимон|пурпур|сиренев|лилов|золот)(?:ов|ев)?(?:ый|ий|ая|яя|ое|ее|ые|ие|ого|его|ой|ей|ую|юю|ых|их)\s+(?!свет\b)\S+",
             low,
         ))
         is_short_adj = (not _is_bare_adj_noun) and (
@@ -676,6 +767,9 @@ class ProdHAClient:
         kelvin_label = ""
         if kelvin_m and 1000 <= int(kelvin_m.group(1)) <= 20000 and (has_light_kw or has_recent_light) and (has_adj_verb or is_short_adj):
             target_kelvin = int(kelvin_m.group(1))
+            kelvin_label = f"{target_kelvin}K"
+        elif kelvin_word_val is not None and (has_light_kw or has_recent_light):
+            target_kelvin = kelvin_word_val
             kelvin_label = f"{target_kelvin}K"
         elif wants_warm and (has_light_kw or has_recent_light) and (has_adj_verb or is_short_adj):
             target_kelvin = 3000
@@ -688,8 +782,8 @@ class ProdHAClient:
             kelvin_label = "нейтральный свет"
 
         wants_light_adj = bool(
-            (bri_m or wants_max or wants_min or wants_brighter or wants_dimmer or target_kelvin is not None or (color_rgb and (has_light_kw or has_recent_light)))
-            and (has_adj_verb or is_short_adj or bool(bri_m) or wants_max or wants_min or wants_brighter or wants_dimmer)
+            (bri_m or bri_pct_override is not None or wants_max or wants_min or wants_brighter or wants_dimmer or wants_reset_color or target_kelvin is not None or (color_rgb and (has_light_kw or has_recent_light)))
+            and (has_adj_verb or is_short_adj or bool(bri_m) or bri_pct_override is not None or wants_max or wants_min or wants_brighter or wants_dimmer or wants_reset_color)
         )
 
         if not (is_on or is_off or is_toggle or wants_light_adj):
@@ -799,13 +893,14 @@ class ProdHAClient:
                     svc = "turn_on" if is_on else ("turn_off" if is_off else "toggle")
                     ok = await self.call_service("light", svc, {"entity_id": online})
                     return {"handled": True, "speech": f"{'Включил' if svc=='turn_on' else 'Выключил'} свет ({matched_area})." if ok else "Не удалось переключить свет.", "route": "prod_ha_area", "fx": ("on" if svc == "turn_on" else "off") if ok else None}
-            # Simple "включи свет" / "выключи свет" / "свет выключи" / "убери свет" -> ALL online lights in the speaking satellite's room!
+            # Simple "включи свет" / "выключи свет здесь" / "вруби свет" / "свет погаси" -> ALL online lights in speaking satellite's room!
+            _low_no_em = re.sub(r"\s+", " ", re.sub(r"[^\w\s-]", " ", low)).strip()
             if re.fullmatch(
                 r"(?:джарвис\s+|пожалуйста\s+)?(?:"
-                r"(?:включи|выключи|потуши|погаси|гаси|туши|зажги|переключи|выруби|отруби|убери|прибавь)\s+света?"
-                r"|свет\s+(?:включи|выключи|потуши|погаси|гаси|туши|зажги|переключи|выруби|отруби|убери)"
+                r"(?:включи|выключи|потуши|погаси|гаси|туши|зажги|переключи|выруби|отруби|вруби|подруби|убери|прибавь)\s+света?(?:\s+(?:здесь|тут))?"
+                r"|свет\s+(?:включи|выключи|потуши|погаси|гаси|туши|зажги|переключи|выруби|отруби|вруби|подруби|убери)(?:\s+(?:здесь|тут))?"
                 r")(?:\s+пожалуйста)?",
-                low,
+                _low_no_em,
             ):
                 sat_room = self.resolve_room(
                     satellite_entity if from_speaker else None,
@@ -842,8 +937,8 @@ class ProdHAClient:
                 target_eid = dyn["entity_id"]
                 target_label = _friendly_ru(dyn)
 
-        # Follow-up target memory: "а теперь сделай тёплым" / "поярче" / "выключи её" within 2 min
-        if target_eid is None and has_recent_light and (wants_light_adj or re.search(r"\b(?:е[её]|его|обратно|также)\b", low)):
+        # Follow-up target memory: "а теперь сделай тёплым" / "поярче" / "выключи её" / bare "выключи" within 2 min
+        if target_eid is None and has_recent_light and (wants_light_adj or re.search(r"\b(?:е[её]|его|обратно|также)\b", low) or low in ("включи", "выключи", "потуши", "погаси", "выруби", "отруби")):
             target_eid = self._last_light_eid
             if target_eid and target_eid in self._states_by_id:
                 target_label = _friendly_ru(self._states_by_id[target_eid])
@@ -888,6 +983,9 @@ class ProdHAClient:
                 pct = max(1, min(100, int(bri_m.group(1))))
                 payload["brightness_pct"] = pct
                 desc_parts.append(f"яркость {pct}%")
+            elif bri_pct_override is not None:
+                payload["brightness_pct"] = bri_pct_override
+                desc_parts.append(f"яркость {bri_pct_override}%")
             elif wants_max:
                 payload["brightness_pct"] = 100
                 desc_parts.append("яркость 100%")
