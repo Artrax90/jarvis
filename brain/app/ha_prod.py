@@ -66,19 +66,19 @@ _CONTROLLABLE_DOMAINS = (
     "scene",
 )
 
-# Color names -> RGB for lights
-_COLOR_RGB_MAP: dict[str, tuple[int, int, int]] = {
-    "красн": (255, 40, 40),
-    "син": (40, 100, 255),
-    "голуб": (40, 200, 255),
-    "бирюз": (0, 220, 210),
-    "зелен": (40, 220, 70),
-    "жёлт": (255, 220, 30),
-    "желт": (255, 220, 30),
-    "оранж": (255, 130, 20),
-    "фиолет": (170, 50, 255),
-    "розов": (255, 80, 170),
-    "бел": (255, 255, 255),
+# Color names -> (RGB, human RU adjective) for lights
+_COLOR_RGB_MAP: dict[str, tuple[tuple[int, int, int], str]] = {
+    "красн": ((255, 40, 40), "красный"),
+    "син": ((40, 100, 255), "синий"),
+    "голуб": ((40, 200, 255), "голубой"),
+    "бирюз": ((0, 220, 210), "бирюзовый"),
+    "зелен": ((40, 220, 70), "зелёный"),
+    "жёлт": ((255, 220, 30), "жёлтый"),
+    "желт": ((255, 220, 30), "жёлтый"),
+    "оранж": ((255, 130, 20), "оранжевый"),
+    "фиолет": ((170, 50, 255), "фиолетовый"),
+    "розов": ((255, 80, 170), "розовый"),
+    "бел": ((255, 255, 255), "белый"),
 }
 
 # Area synonyms -> canonical HA area names on prod HA
@@ -100,8 +100,8 @@ _ENTITY_SYNONYMS: list[tuple[str, str, str]] = [
     (r"\b(?:индикатор\w*(?:\s+шлюз\w*)?|подсветк\w*\s+шлюз\w*|ламп\w*\s+шлюз\w*)\b", "light.lumi_mgl03_09bc_indicator_light", "индикатор шлюза"),
     (r"\b(?:лент\w*|yeelight|илайт|йелайт|подсветк\w*)\b", "light.yeelight_stripe_0x0000000012a85e99", "ленту Yeelight"),
     (r"\b(?:филипс\w*|филлипс\w*|philips|ламп\w*\s+шар|умн\w*\s+ламп\w*|шар(?:ик)?)\b", "light.xiaomi_philips_smart_led_ball", "лампу шар Филипс"),
-    (r"\b(?:потол(?:ок|к)\w*|потолочн\w*(?:\s+(?:свет\w*|подсветк\w*|лент\w*|ламп\w*))?|wled|влед|дабл[\s-]?ю[\s-]?лед|w[\s-]?led|w[\s-]?red|в[\s-]?ред|вэ[\s-]?лед|дубль[\s-]?ве[\s-]?лед|светодиод\w*\s+подсветк\w*|светодиодк\w*)\b", "light.wled", "потолок"),
-    (r"\b(?:lamp)\b", "light.philips_ceiling_d35f_light", "лампу"),
+    (r"\b(?:потол(?:ок|к)\w*|потолочн\w*(?:\s+(?:свет\w*|подсветк\w*|лент\w*))?|wled|влед|дабл[\s-]?ю[\s-]?лед|w[\s-]?led|w[\s-]?red|в[\s-]?ред|вэ[\s-]?лед|дубль[\s-]?ве[\s-]?лед|светодиод\w*\s+подсветк\w*|светодиодк\w*)\b", "light.wled", "потолок"),
+    (r"\b(?:потолочн\w*\s+ламп\w*|lamp)\b", "light.philips_ceiling_d35f_light", "лампу"),
     (r"\b(?:туалет\w*)\b", "__AREA_TOILET_LIGHT__", "свет в туалете"),
     (r"\b(?:arwen|арвен|люстр\w*)\b", "light.yeelink_ceilc_8420_switch_status", "люстру Arwen"),
     (r"\b(?:кондиционер\w*|конде[йяю])\b", "switch.konditsioner", "кондиционер"),
@@ -526,7 +526,9 @@ class ProdHAClient:
         bri_m = re.search(r"\bяркость\b.*?\b(\d{1,3})\s*(?:%|процент\w*)?", low) or re.search(r"\bна\s+(\d{1,3})\s*(?:%|процент\w*)", low)
         wants_brighter = bool(re.search(r"\b(?:поярче|ярче|прибав\w*\s+яркость|увелич\w*\s+яркость)\b", low))
         wants_dimmer = bool(re.search(r"\b(?:потусклее|потемнее|тусклее|темнее|убав\w*\s+яркость|уменьш\w*\s+яркость)\b", low))
-        color_rgb = next((rgb for stem, rgb in _COLOR_RGB_MAP.items() if re.search(rf"\b{stem}[а-я]*\b", low)), None)
+        color_hit = next((val for stem, val in _COLOR_RGB_MAP.items() if re.search(rf"\b{stem}[а-я]*\b", low)), None)
+        color_rgb = color_hit[0] if color_hit else None
+        color_name = color_hit[1] if color_hit else ""
         kelvin_m = re.search(r"\b([1-6]\d{3})\s*(?:к|k|кельвин\w*)?\b", low)
         wants_warm = bool(re.search(r"\b(?:тепл\w*|потеплее|мягк\w*|уютн\w*|желтоват\w*)\b", low))
         wants_cold = bool(re.search(r"\b(?:холодн\w*|похолоднее|ледян\w*|дневн\w*|бодрящ\w*)\b", low))
@@ -762,12 +764,12 @@ class ProdHAClient:
             elif color_rgb:
                 if "rgb" in modes or "hs" in modes:
                     payload["rgb_color"] = list(color_rgb)
-                    desc_parts.append("цвет")
+                    desc_parts.append(f"{color_name} цвет" if color_name else "цвет")
                 elif "color_temp" in modes:
                     min_k = int(attrs.get("min_color_temp_kelvin") or 2700)
                     max_k = int(attrs.get("max_color_temp_kelvin") or 6500)
                     payload["color_temp_kelvin"] = max_k if color_rgb[2] > color_rgb[0] else min_k
-                    desc_parts.append("оттенок")
+                    desc_parts.append(f"{color_name} оттенок" if color_name else "оттенок")
             if len(payload) == 1:
                 return {"handled": True, "speech": f"Лампа «{target_label}» не поддерживает такую настройку цвета.", "route": "prod_ha_unsupported", "fx": None}
             ok = await self.call_service("light", "turn_on", payload)
