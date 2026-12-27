@@ -55,6 +55,14 @@ main.scheduler.send_telegram_photo = _fake_tg
 main.scheduler.send_telegram_video = _fake_tg
 
 
+async def _fake_prod_ha_call(dom: str, svc: str, data: dict) -> bool:
+    return True
+
+
+if hasattr(main, "prod_ha") and main.prod_ha:
+    main.prod_ha.call_service = _fake_prod_ha_call
+
+
 async def run_all() -> int:
     passed = 0
     failed: list[str] = []
