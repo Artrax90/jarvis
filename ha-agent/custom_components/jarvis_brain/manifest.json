@@ -1,0 +1,11 @@
+{
+  "domain": "jarvis_brain",
+  "name": "J.A.R.V.I.S. Brain",
+  "codeowners": ["@Artrax90"],
+  "config_flow": true,
+  "documentation": "https://github.com/Artrax90/jarvis",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "requirements": [],
+  "version": "1.0.0"
+}

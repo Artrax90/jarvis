@@ -1,0 +1,643 @@
+"""Dual-HA bridge for controlling the production Home Assistant instance (e.g. 192.168.1.59:8123).
+
+Keeps the test HA (HA_URL, e.g. 192.168.1.144) dedicated to ESP32-S3 speaker hardware hooks
+(chimes, OLED toast, display mood, radar/SCD41 sensors, alarm ringing), while routing real
+smart-home control & entity queries cleanly to HA_PROD_URL when configured.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from typing import Any
+
+import aiohttp
+
+_LOGGER = logging.getLogger("jarvis_brain.ha_prod")
+
+# Hard safety blocklist: never toggled by voice (avoid killing servers, alarm triggers, Z2M pairing, locks)
+_BLOCKED_ENTITY_IDS = {
+    "switch.0x70b3d52b60112df1",           # NUC_plug (server power!)
+    "switch.54ef442209bc_alarm_trigger",   # gateway-3 Alarm Trigger
+    "switch.zigbee2mqtt_bridge_permit_join",
+    "switch.xiaomi_gateway_3_pre_release",
+}
+_BLOCKED_SUFFIXES = (
+    "_child_lock",
+    "_physical_control_locked",
+    "_sync_send",
+    "_sync_send_2",
+    "_sync_send_3",
+    "_sync_receive",
+    "_sync_receive_2",
+    "_sync_receive_3",
+    "_reverse",
+    "_reverse_2",
+    "_reverse_3",
+    "_do_not_disturb",
+)
+_BLOCKED_IN_BULK = {
+    "light.lumi_mgl03_09bc_indicator_light",
+    "light.esp32_s3_voice_assistant_status_led",
+    "switch.tv_plug",
+    "switch.konditsioner",
+    "switch.artrax_pc_2",
+    "switch.0x70b3d52b60112df1",
+}
+_GUEST_DENY_ENTITIES = {
+    "switch.artrax_pc_2",
+    "switch.konditsioner",
+    "switch.tv_plug",
+    "switch.0x70b3d52b60112df1",
+}
+
+_CONTROLLABLE_DOMAINS = (
+    "light",
+    "switch",
+    "climate",
+    "cover",
+    "fan",
+    "humidifier",
+    "media_player",
+    "vacuum",
+    "script",
+    "scene",
+)
+
+# Color names -> RGB for lights
+_COLOR_RGB_MAP: dict[str, tuple[int, int, int]] = {
+    "красн": (255, 40, 40),
+    "син": (40, 100, 255),
+    "голуб": (40, 200, 255),
+    "бирюз": (0, 220, 210),
+    "зелен": (40, 220, 70),
+    "жёлт": (255, 220, 30),
+    "желт": (255, 220, 30),
+    "оранж": (255, 130, 20),
+    "фиолет": (170, 50, 255),
+    "розов": (255, 80, 170),
+    "бел": (255, 255, 255),
+}
+
+# Area synonyms -> canonical HA area names on prod HA
+_AREA_SYNONYMS: dict[str, list[str]] = {
+    "Спальня": ["спальн"],
+    "Зал": ["зал"],
+    "Гостиная": ["гостин"],
+    "Кухня": ["кухн"],
+    "Коридор": ["коридор", "прихож"],
+    "Туалет": ["туалет", "санузел", "уборн"],
+}
+
+# Explicit high-confidence Russian synonyms -> entity_id (fallbacks to dynamic fuzzy match for any new devices!)
+_ENTITY_SYNONYMS: list[tuple[str, str, str]] = [
+    # (regex pattern, entity_id, human RU label)
+    (r"\b(?:клавиатур\w*)\b", "light.klaviatura", "подсветку клавиатуры"),
+    (r"\b(?:градиент\w*)\b", "__GRADIENT_SCRIPT__", "градиент WLED"),
+    (r"\b(?:ночник\w*)\b", "switch.wled_nightlight", "ночник WLED"),
+    (r"\b(?:индикатор\w*(?:\s+шлюз\w*)?|подсветк\w*\s+шлюз\w*|ламп\w*\s+шлюз\w*)\b", "light.lumi_mgl03_09bc_indicator_light", "индикатор шлюза"),
+    (r"\b(?:wled|влед|дабл[\s-]?ю[\s-]?лед|светодиод\w*\s+подсветк\w*|светодиодк\w*)\b", "light.wled", "подсветку WLED"),
+    (r"\b(?:лент\w*|yeelight|илайт|йелайт|подсветк\w*)\b", "light.yeelight_stripe_0x0000000012a85e99", "ленту Yeelight"),
+    (r"\b(?:филипс\w*|филлипс\w*|philips|ламп\w*\s+шар|умн\w*\s+ламп\w*|шар)\b", "light.xiaomi_philips_smart_led_ball", "лампу Xiaomi Philips"),
+    (r"\b(?:туалет\w*)\b", "__AREA_TOILET_LIGHT__", "свет в туалете"),
+    (r"\b(?:arwen|арвен|люстр\w*)\b", "light.yeelink_ceilc_8420_switch_status", "люстру Arwen"),
+    (r"\b(?:кондиционер\w*|конде[йяю])\b", "switch.konditsioner", "кондиционер"),
+    (r"\b(?:колонк\w*|акустик\w*|сабвуфер\w*)\b", "switch.kolonki_2", "колонки"),
+    (r"\b(?:розетк\w*\s+(?:тв|телевизор\w*)|tv[\s_]?plug)\b", "switch.tv_plug", "розетку телевизора"),
+    (r"\b(?:комп(?:ьютер)?\w*|artrax[\s-]?pc|пк)\b", "switch.artrax_pc_2", "компьютер Artrax-PC"),
+    (r"\b(?:увлажнител\w*)\b", "humidifier.zhimi_ca4_4276_humidifier", "увлажнитель"),
+    (r"\b(?:валер\w*|пылесос\w*|робот[\s-]?пылесос\w*)\b", "vacuum.ijai_v19_b227_robot_cleaner", "робот-пылесос Валера"),
+    (r"\b(?:телевизор\w*|тв|самсунг\w*|samsung)\b", "media_player.spalnia_samsung_tv", "телевизор Samsung"),
+]
+
+
+_GENERIC_STOP_TOKENS = {
+    "plug", "розетка", "розетку", "light", "lamp", "switch", "power", "mode",
+    "status", "lock", "child", "strip", "button", "sensor", "auto", "test",
+    "segment", "smart", "led", "indicator", "trigger", "control", "device",
+}
+
+_BLOCKED_NAME_RE = re.compile(
+    r"\b(?:nuc[\s_]?plug|нюк[\s_]?плаг|розетк\w*\s+нюк\w*|розетк\w*\s+сервер\w*|\bnuc\b|"
+    r"alarm[\s_]?trigger|permit[\s_]?join|child[\s_]?lock|pre[\s_]?release|physical[\s_]?control[\s_]?lock\w*|"
+    r"zigbee2mqtt[\s_]?bridge)\b",
+    re.IGNORECASE,
+)
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").lower().replace("ё", "е")).strip()
+
+
+def _is_blocked(entity_id: str) -> bool:
+    el = entity_id.lower()
+    if el in _BLOCKED_ENTITY_IDS:
+        return True
+    return any(el.endswith(sfx) for sfx in _BLOCKED_SUFFIXES)
+
+
+def _friendly_ru(st: dict) -> str:
+    eid = str(st.get("entity_id") or "")
+    overrides = {
+        "light.xiaomi_philips_smart_led_ball": "лампа Xiaomi Philips",
+        "light.klaviatura": "клавиатура",
+        "light.yeelight_stripe_0x0000000012a85e99": "лента Yeelight",
+        "light.wled": "подсветка WLED",
+        "light.lumi_mgl03_09bc_indicator_light": "индикатор шлюза",
+        "switch.konditsioner": "кондиционер",
+        "switch.kolonki_2": "колонки",
+        "switch.artrax_pc_2": "компьютер",
+        "switch.tv_plug": "розетка телевизора",
+        "switch.wled_nightlight": "ночник WLED",
+        "vacuum.ijai_v19_b227_robot_cleaner": "пылесос Валера",
+        "media_player.spalnia_samsung_tv": "телевизор Samsung",
+        "media_player.zal": "медиаплеер в зале",
+        "humidifier.zhimi_ca4_4276_humidifier": "увлажнитель",
+    }
+    if eid in overrides:
+        return overrides[eid]
+    fn = str((st.get("attributes") or {}).get("friendly_name") or eid).strip()
+    return fn
+
+
+def _fmt_vacuum_state(state: str) -> str:
+    m = {
+        "docked": "на базе",
+        "cleaning": "убирается",
+        "paused": "на паузе",
+        "returning": "едет на базу",
+        "idle": "ждёт",
+        "error": "в ошибке",
+        "unavailable": "не в сети",
+    }
+    return m.get(state, state)
+
+
+class ProdHAClient:
+    """Async client for production Home Assistant with caching, area metadata, and safe RU control."""
+
+    def __init__(self, url: str | None = None, token: str | None = None) -> None:
+        self.url = (url if url is not None else os.environ.get("HA_PROD_URL", "")).strip().rstrip("/")
+        self.token = (token if token is not None else os.environ.get("HA_PROD_TOKEN", "")).strip()
+        self._session: aiohttp.ClientSession | None = None
+        self._states_cache: list[dict] | None = None
+        self._states_by_id: dict[str, dict] = {}
+        self._states_ts: float = 0.0
+        self._meta_ts: float = 0.0
+        self._entity_area: dict[str, str] = {}
+        self._entity_aliases: dict[str, list[str]] = {}
+        self._areas: dict[str, str] = {}
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.url and self.token)
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
+        return self._session
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+    def invalidate_cache(self) -> None:
+        self._states_ts = 0.0
+
+    async def get_states(self, force: bool = False) -> list[dict]:
+        if not self.enabled:
+            return []
+        now = time.monotonic()
+        if not force and self._states_cache is not None and (now - self._states_ts) < 2.5:
+            return self._states_cache
+        try:
+            sess = self._get_session()
+            headers = {"Authorization": f"Bearer {self.token}"}
+            async with sess.get(f"{self.url}/api/states", headers=headers) as resp:
+                if resp.status < 300:
+                    data = await resp.json()
+                    if isinstance(data, list):
+                        self._states_cache = data
+                        self._states_by_id = {
+                            str(x.get("entity_id")): x for x in data if isinstance(x, dict) and x.get("entity_id")
+                        }
+                        self._states_ts = now
+                        if (now - self._meta_ts) > 300.0:
+                            asyncio.create_task(self.refresh_metadata())
+                        return data
+                _LOGGER.warning("Prod HA GET /api/states -> %s", resp.status)
+        except Exception as e:
+            _LOGGER.warning("Prod HA GET /api/states failed: %s", e)
+        return self._states_cache or []
+
+    async def get_state(self, entity_id: str) -> dict | None:
+        states = await self.get_states()
+        if not states:
+            return None
+        return self._states_by_id.get(entity_id)
+
+    async def call_service(self, domain: str, service: str, data: dict) -> bool:
+        if not self.enabled:
+            return False
+        eid = data.get("entity_id")
+        if isinstance(eid, str) and _is_blocked(eid):
+            _LOGGER.warning("Prod HA BLOCKED service %s.%s on %s", domain, service, eid)
+            return False
+        if isinstance(eid, list):
+            safe_ids = [x for x in eid if not _is_blocked(str(x))]
+            if not safe_ids:
+                return False
+            data = {**data, "entity_id": safe_ids}
+        try:
+            sess = self._get_session()
+            headers = {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
+            async with sess.post(f"{self.url}/api/services/{domain}/{service}", headers=headers, json=data) as resp:
+                self.invalidate_cache()
+                if resp.status < 300:
+                    return True
+                txt = await resp.text()
+                _LOGGER.warning("Prod HA POST %s.%s -> %s: %s", domain, service, resp.status, txt[:200])
+        except Exception as e:
+            _LOGGER.warning("Prod HA POST %s.%s failed: %s", domain, service, e)
+        return False
+
+    async def refresh_metadata(self) -> None:
+        if not self.enabled:
+            return
+        self._meta_ts = time.monotonic()
+        ws_url = self.url.replace("https://", "wss://").replace("http://", "ws://") + "/api/websocket"
+        try:
+            sess = self._get_session()
+            async with sess.ws_connect(ws_url, timeout=8.0) as ws:
+                await ws.receive_json()
+                await ws.send_json({"type": "auth", "access_token": self.token})
+                auth_r = await ws.receive_json()
+                if auth_r.get("type") != "auth_ok":
+                    return
+                mid = 1
+
+                async def _call(payload: dict) -> Any:
+                    nonlocal mid
+                    payload["id"] = mid
+                    mid += 1
+                    await ws.send_json(payload)
+                    while True:
+                        m = await ws.receive_json()
+                        if m.get("id") == payload["id"]:
+                            return m.get("result")
+
+                areas_r = await _call({"type": "config/area_registry/list"}) or []
+                devs_r = await _call({"type": "config/device_registry/list"}) or []
+                ents_r = await _call({"type": "config/entity_registry/list"}) or []
+
+                areas = {a["area_id"]: a["name"] for a in areas_r if a.get("area_id") and a.get("name")}
+                dev_area = {d["id"]: d.get("area_id") for d in devs_r if d.get("id") and d.get("area_id")}
+                ent_area: dict[str, str] = {}
+                ent_aliases: dict[str, list[str]] = {}
+                for e in ents_r:
+                    eid = str(e.get("entity_id") or "")
+                    if not eid:
+                        continue
+                    aid = e.get("area_id") or dev_area.get(e.get("device_id") or "")
+                    if aid and aid in areas:
+                        ent_area[eid] = areas[aid]
+                    al = [str(x).strip() for x in (e.get("aliases") or []) if str(x).strip()]
+                    if al:
+                        ent_aliases[eid] = al
+                self._areas = areas
+                self._entity_area = ent_area
+                self._entity_aliases = ent_aliases
+        except Exception as e:
+            _LOGGER.debug("Prod HA metadata refresh failed: %s", e)
+
+    async def build_prompt_summary(self) -> str:
+        """Compact live summary of online prod HA lights/devices for LLM awareness."""
+        states = await self.get_states()
+        if not states:
+            return ""
+        on_lights = [_friendly_ru(s) for s in states if s["entity_id"].startswith("light.") and s.get("state") == "on" and s["entity_id"] not in _BLOCKED_IN_BULK]
+        on_sw = [_friendly_ru(s) for s in states if s["entity_id"] in ("switch.konditsioner", "switch.artrax_pc_2", "switch.kolonki_2", "switch.tv_plug") and s.get("state") == "on"]
+        parts = []
+        parts.append("свет в боевом HA включён: " + (", ".join(on_lights) if on_lights else "весь выключен"))
+        if on_sw:
+            parts.append("приборы включены: " + ", ".join(on_sw))
+        vac = self._states_by_id.get("vacuum.ijai_v19_b227_robot_cleaner")
+        if vac:
+            parts.append(f"пылесос Валера: {_fmt_vacuum_state(str(vac.get('state') or ''))}")
+        return "; ".join(parts)
+
+    def _find_dynamic_entity(self, text_low: str, states: list[dict], domain_hint: str | None = None) -> dict | None:
+        """Match any user-added entity by friendly_name or alias (strict token-overlap; never mismatches blocked entities)."""
+        clean = re.sub(
+            r"\b(?:джарвис|пожалуйста|включи\w*|выключи\w*|отключи\w*|потуши\w*|погаси\w*|зажги\w*|переключи\w*|подруби\w*|поставь|сделай|на|в|во|весь|всю|все|свет|лампу|яркость)\b",
+            " ",
+            text_low,
+        )
+        toks = [t for t in re.findall(r"[а-яa-z0-9]+", clean) if len(t) >= 3]
+        if not toks:
+            return None
+        # Need at least one non-generic token to avoid matching unrelated devices on "plug"/"light"/etc.
+        non_generic = [t for t in toks if t not in _GENERIC_STOP_TOKENS]
+        if not non_generic:
+            return None
+        best: tuple[float, int, dict] | None = None
+        for st in states:
+            eid = str(st.get("entity_id") or "")
+            dom = eid.split(".")[0]
+            if dom not in _CONTROLLABLE_DOMAINS:
+                continue
+            if domain_hint and dom != domain_hint:
+                continue
+            fn = _norm(str((st.get("attributes") or {}).get("friendly_name") or ""))
+            aliases = [_norm(a) for a in self._entity_aliases.get(eid, [])]
+            hay_tokens = set(re.findall(r"[а-яa-z0-9]+", " ".join([fn, eid.replace("_", " ").replace(".", " "), *aliases])))
+            matched = 0
+            ng_matched = 0
+            for t in toks:
+                hit = t in hay_tokens or (len(t) >= 4 and any(h.startswith(t[:4]) for h in hay_tokens))
+                if hit:
+                    matched += 1
+                    if t in non_generic:
+                        ng_matched += 1
+            if ng_matched == 0 or matched == 0:
+                continue
+            ratio = matched / len(toks)
+            if ratio < 0.70:
+                continue
+            online_bonus = 1 if st.get("state") not in ("unavailable", "unknown") else 0
+            key = (ratio, matched * 10 + online_bonus, st)
+            if best is None or (key[0], key[1]) > (best[0], best[1]):
+                best = key
+        return best[2] if best else None
+
+    async def handle_command(self, text: str, sp_role: str = "owner", from_speaker: bool = True) -> dict | None:
+        """Handle smart-home queries & controls against prod HA.
+
+        Returns None if not a smart-home command, else dict:
+          {"handled": True, "speech": "...", "route": "...", "fx": "on"|"off"|None}
+        """
+        if not self.enabled:
+            return None
+        raw = (text or "").strip()
+        low = _norm(raw.strip(" .!?"))
+        if not low:
+            return None
+
+        # Never intercept negative commands like "не включай свет"
+        if re.search(r"\b(?:не\s+(?:включ|выключ|зажиг|гаси|туши|открыв|закрыв|запуск)|прекрати\s+|перестань\s+)\b", low):
+            return None
+        # Never intercept reminders/scheduled commands ("напомни включить свет", "выключи свет через 10 минут")
+        if re.search(r"\b(?:напомн\w*|будильник\w*|через\s+\d+|в\s+\d{1,2}:\d{2}|завтра|каждый\s+день|если\s+я\s+скажу)\b", low):
+            return None
+
+        # Skip pure tech/server/DevOps questions or non-home homonyms
+        if re.search(r"\b(?:контейнер\w*|докер\w*|docker|сервер\w*|nginx|grafana|proxmox|ssh|git|бэкап\w*|навык\w*|скилл\w*|режим\s+(?:кино|фокус|тишин|гост|ночн|самоуничтож)|экран\w*\s+колонк|диспле\w*|громкост\w*\s+колонк|громкост\w*\s+джарвис|что\s+значит|что\s+такое|сколько\s+стоит|почему|зачем)\b", low):
+            return None
+
+        # --- 1. STATUS / READ-ONLY QUERIES ---
+        # "какой свет сейчас включён?", "что сейчас горит?", "включён ли свет?"
+        if re.search(r"\b(?:какой\s+свет\s+(?:сейчас\s+)?(?:включ\w*|горит)|какие\s+лампы\s+(?:сейчас\s+)?(?:включ\w*|горят)|что\s+(?:сейчас\s+)?горит|горит\s+ли\s+свет|включ[её]н\s+ли\s+свет|свет\s+включ[её]н)\b", low):
+            states = await self.get_states()
+            if not states:
+                return {"handled": True, "speech": "Не смог связаться с боевым Home Assistant.", "route": "prod_ha_err", "fx": None}
+            on_l = [
+                _friendly_ru(s)
+                for s in states
+                if s["entity_id"].startswith("light.")
+                and s.get("state") == "on"
+                and s["entity_id"] not in _BLOCKED_IN_BULK
+            ]
+            if not on_l:
+                return {"handled": True, "speech": "Сейчас весь свет в доме выключен.", "route": "prod_ha_status", "fx": None}
+            return {"handled": True, "speech": f"Сейчас включено: {', '.join(on_l)}.", "route": "prod_ha_status", "fx": None}
+
+        # "что сейчас включено дома?", "какие устройства работают?"
+        if re.search(r"\b(?:что\s+(?:сейчас\s+)?включено\s+(?:дома|в\s+доме|в\s+квартире)|какие\s+(?:устройств|прибор)\w*\s+(?:сейчас\s+)?(?:включ\w*|работа\w*))\b", low):
+            states = await self.get_states()
+            if not states:
+                return {"handled": True, "speech": "Боевой Home Assistant сейчас недоступен.", "route": "prod_ha_err", "fx": None}
+            active = [
+                _friendly_ru(s)
+                for s in states
+                if (
+                    (s["entity_id"].startswith("light.") and s["entity_id"] not in _BLOCKED_IN_BULK)
+                    or s["entity_id"] in ("switch.konditsioner", "switch.artrax_pc_2", "switch.kolonki_2", "switch.tv_plug", "switch.wled_nightlight")
+                )
+                and s.get("state") == "on"
+            ]
+            if not active:
+                return {"handled": True, "speech": "Из света и основных приборов сейчас всё выключено.", "route": "prod_ha_status", "fx": None}
+            return {"handled": True, "speech": f"Сейчас работают: {', '.join(active)}.", "route": "prod_ha_status", "fx": None}
+
+        # Vacuum status
+        if re.search(r"\b(?:где\s+(?:валер|пылесос)|статус\s+(?:валер|пылесос)|что\s+(?:делает|с)\s+(?:валер|пылесос)|заряд\s+(?:валер|пылесос))\b", low):
+            await self.get_states()
+            vac = self._states_by_id.get("vacuum.ijai_v19_b227_robot_cleaner")
+            if not vac:
+                return None
+            st_ru = _fmt_vacuum_state(str(vac.get("state") or ""))
+            bat = (vac.get("attributes") or {}).get("battery_level")
+            bat_s = f", заряд {bat}%" if bat is not None else ""
+            return {"handled": True, "speech": f"Пылесос Валера сейчас {st_ru}{bat_s}.", "route": "prod_ha_status", "fx": None}
+
+        # --- 2. VACUUM COMMANDS ---
+        if re.search(r"\b(?:валер\w*|пылесос\w*|уборк\w*)\b", low) and re.search(r"\b(?:запуст\w*|начн\w*|включ\w*|пропылесос\w*|уберись|на\s+баз\w*|домой|стоп|останов\w*|пауз\w*|хватит|верни)\b", low):
+            if sp_role == "guest":
+                return {"handled": True, "speech": "Управлять пылесосом может только владелец.", "route": "prod_ha_rbac", "fx": None}
+            vac_eid = "vacuum.ijai_v19_b227_robot_cleaner"
+            if re.search(r"\b(?:на\s+баз\w*|домой|верни)\b", low):
+                ok = await self.call_service("vacuum", "return_to_base", {"entity_id": vac_eid})
+                return {"handled": True, "speech": "Отправил Валеру на базу." if ok else "Не удалось отправить пылесос на базу.", "route": "prod_ha_vacuum", "fx": None}
+            if re.search(r"\b(?:пауз\w*)\b", low):
+                ok = await self.call_service("vacuum", "pause", {"entity_id": vac_eid})
+                return {"handled": True, "speech": "Поставил Валеру на паузу." if ok else "Не удалось поставить пылесос на паузу.", "route": "prod_ha_vacuum", "fx": None}
+            if re.search(r"\b(?:стоп|останов\w*|выключ\w*|хватит)\b", low):
+                ok = await self.call_service("vacuum", "stop", {"entity_id": vac_eid})
+                return {"handled": True, "speech": "Остановил Валеру." if ok else "Не удалось остановить пылесос.", "route": "prod_ha_vacuum", "fx": None}
+            ok = await self.call_service("vacuum", "start", {"entity_id": vac_eid})
+            return {"handled": True, "speech": "Запустил Валеру на уборку." if ok else "Не удалось запустить пылесос.", "route": "prod_ha_vacuum", "fx": None}
+
+        # --- 3. ACTION VERB DETECTION ---
+        is_on = bool(re.search(r"\b(?:включ\w*|зажг\w*|зажги|подруб\w*|вруб\w*|откро[йю]|подсвет\w*\s+вкл)\b", low))
+        is_off = bool(re.search(r"\b(?:выключ\w*|отключ\w*|потуш\w*|погас\w*|гаси|туши|закро[йю]|выруб\w*)\b", low))
+        is_toggle = bool(re.search(r"\bпереключ\w*\b", low))
+
+        # Brightness / Color adjustments (require light target or "яркость/цвет")
+        bri_m = re.search(r"\bяркость\b.*?\b(\d{1,3})\s*(?:%|процент\w*)?", low) or re.search(r"\bна\s+(\d{1,3})\s*(?:%|процент\w*)", low)
+        wants_brighter = bool(re.search(r"\b(?:поярче|прибав\w*\s+яркость|увелич\w*\s+яркость)\b", low))
+        wants_dimmer = bool(re.search(r"\b(?:потусклее|потемнее|убав\w*\s+яркость|уменьш\w*\s+яркость)\b", low))
+        color_rgb = next((rgb for stem, rgb in _COLOR_RGB_MAP.items() if re.search(rf"\b{stem}[а-я]*\b", low)), None)
+        wants_light_adj = bool(bri_m or wants_brighter or wants_dimmer or (color_rgb and re.search(r"\b(?:свет|ламп|лент|подсветк|wled|влед|клавиатур|цвет)\b", low)))
+
+        if not (is_on or is_off or is_toggle or wants_light_adj):
+            return None
+
+        # Avoid swallowing music/media commands ("включи музыку/песню/радио/дождь/трек")
+        if re.search(r"\b(?:музык\w*|песн\w*|трек\w*|радио|альбом\w*|звук\w*\s+дожд|дожд[ья]|океан|камин|кост[её]р|шум\b|таймер\w*|будильник\w*|режим\s+работ|микрофон\w*)\b", low):
+            return None
+
+        states = await self.get_states()
+        if not states:
+            return {"handled": True, "speech": "Не смог достучаться до боевого Home Assistant.", "route": "prod_ha_err", "fx": None}
+
+        # Hard pre-guard: if user explicitly named a safety-blocked entity (NUC_plug, alarm_trigger, etc.), refuse immediately!
+        if _BLOCKED_NAME_RE.search(low):
+            return {"handled": True, "speech": "Этим системным переключателем я не управляю голосом в целях безопасности.", "route": "prod_ha_blocked", "fx": None}
+
+        # --- 4. BULK LIGHTS ("весь свет" / "свет везде" / "выключи всё") ---
+        if (is_on or is_off) and re.search(r"\b(?:вес[ьт]\s+свет|свет\s+везде|везде\s+свет|все\s+ламп\w*|погаси\s+вс[её]|потуши\s+вс[её]|выруби\s+вс[её]\s+свет|выключи\s+вс[её])\b", low):
+            targets = [
+                s["entity_id"]
+                for s in states
+                if s["entity_id"].startswith("light.")
+                and s.get("state") not in ("unavailable", "unknown")
+                and s["entity_id"] not in _BLOCKED_IN_BULK
+            ]
+            if not targets:
+                return {"handled": True, "speech": "Нет доступных ламп в сети.", "route": "prod_ha_bulk", "fx": None}
+            svc = "turn_on" if is_on else "turn_off"
+            ok = await self.call_service("light", svc, {"entity_id": targets})
+            if not ok:
+                return {"handled": True, "speech": "Не удалось переключить свет.", "route": "prod_ha_err", "fx": None}
+            return {
+                "handled": True,
+                "speech": f"{'Включил' if is_on else 'Выключил'} весь доступный свет ({len(targets)}).",
+                "route": "prod_ha_bulk",
+                "fx": "on" if is_on else "off",
+            }
+
+        # --- 5. RESOLVE TARGET ENTITY ---
+        target_eid: str | None = None
+        target_label: str = ""
+        for pat, eid, lbl in _ENTITY_SYNONYMS:
+            if re.search(pat, low):
+                target_eid = eid
+                target_label = lbl
+                break
+
+        # Special: gradient WLED script
+        if target_eid == "__GRADIENT_SCRIPT__":
+            sc = "gradient_wled_on" if (is_on or not is_off) else "gradient_wled_off"
+            ok = await self.call_service("script", sc, {})
+            return {
+                "handled": True,
+                "speech": ("Включил градиент WLED." if sc.endswith("_on") else "Выключил градиент WLED.") if ok else "Не удалось запустить скрипт градиента.",
+                "route": "prod_ha_script",
+                "fx": ("on" if sc.endswith("_on") else "off") if ok else None,
+            }
+
+        # Special: toilet lights (3 yeelink bulbs)
+        if target_eid == "__AREA_TOILET_LIGHT__":
+            t_bulbs = ["light.yeelink_monob_cfe8_light", "light.yeelink_monob_eec5_light", "light.yeelink_monob_2ac9_light"]
+            online = [e for e in t_bulbs if self._states_by_id.get(e, {}).get("state") not in ("unavailable", "unknown", None)]
+            if not online:
+                return {"handled": True, "speech": "Лампы в туалете сейчас не в сети в боевом Home Assistant.", "route": "prod_ha_unavail", "fx": None}
+            svc = "turn_on" if is_on else ("turn_off" if is_off else "toggle")
+            ok = await self.call_service("light", svc, {"entity_id": online})
+            return {"handled": True, "speech": f"{'Включил' if svc=='turn_on' else 'Выключил'} свет в туалете." if ok else "Не удалось переключить свет в туалете.", "route": "prod_ha_area", "fx": ("on" if svc == "turn_on" else "off") if ok else None}
+
+        # Area light command: "включи свет в спальне / зале / кухне..."
+        if target_eid is None and re.search(r"\b(?:свет|ламп\w*)\b", low):
+            matched_area = None
+            for aname, stems in _AREA_SYNONYMS.items():
+                if any(re.search(rf"\b{st}[а-я]*\b", low) for st in stems):
+                    matched_area = aname
+                    break
+            if matched_area:
+                area_lights = [
+                    s for s in states
+                    if s["entity_id"].startswith("light.")
+                    and s["entity_id"] not in _BLOCKED_IN_BULK
+                    and self._entity_area.get(s["entity_id"]) == matched_area
+                ]
+                online = [s["entity_id"] for s in area_lights if s.get("state") not in ("unavailable", "unknown")]
+                if area_lights and not online:
+                    return {"handled": True, "speech": f"В зоне «{matched_area}» все лампы сейчас не в сети.", "route": "prod_ha_unavail", "fx": None}
+                if online:
+                    svc = "turn_on" if is_on else ("turn_off" if is_off else "toggle")
+                    ok = await self.call_service("light", svc, {"entity_id": online})
+                    return {"handled": True, "speech": f"{'Включил' if svc=='turn_on' else 'Выключил'} свет ({matched_area})." if ok else "Не удалось переключить свет.", "route": "prod_ha_area", "fx": ("on" if svc == "turn_on" else "off") if ok else None}
+            # Simple "включи свет" / "выключи свет" -> Xiaomi Philips Smart LED Ball (main live bulb)
+            if re.fullmatch(r"(?:джарвис\s+|пожалуйста\s+)?(?:включи|выключи|потуши|погаси|зажги|переключи)\s+свет(?:\s+пожалуйста)?", low):
+                target_eid = "light.xiaomi_philips_smart_led_ball"
+                target_label = "лампу Xiaomi Philips"
+
+        # Dynamic fuzzy match across ALL non-blocked entities (picks up newly added devices automatically!)
+        if target_eid is None:
+            dom_hint = "light" if (wants_light_adj or re.search(r"\b(?:свет|ламп\w*)\b", low)) else None
+            dyn = self._find_dynamic_entity(low, states, domain_hint=dom_hint)
+            if dyn is not None:
+                target_eid = dyn["entity_id"]
+                target_label = _friendly_ru(dyn)
+
+        if not target_eid:
+            return None
+
+        if _is_blocked(target_eid):
+            return {"handled": True, "speech": "Этим системным переключателем я не управляю голосом в целях безопасности.", "route": "prod_ha_blocked", "fx": None}
+
+        _acc_overrides = {
+            "light.xiaomi_philips_smart_led_ball": "лампу Xiaomi Philips",
+            "light.klaviatura": "подсветку клавиатуры",
+            "light.yeelight_stripe_0x0000000012a85e99": "ленту Yeelight",
+            "light.wled": "подсветку WLED",
+            "light.lumi_mgl03_09bc_indicator_light": "индикатор шлюза",
+            "switch.tv_plug": "розетку телевизора",
+            "switch.wled_nightlight": "ночник WLED",
+        }
+        target_label = _acc_overrides.get(target_eid, target_label)
+
+        if sp_role == "guest" and target_eid in _GUEST_DENY_ENTITIES:
+            return {"handled": True, "speech": "Отключать питание этой техники может только владелец.", "route": "prod_ha_rbac", "fx": None}
+
+        st_obj = self._states_by_id.get(target_eid)
+        if st_obj is None:
+            return {"handled": True, "speech": f"Не нашёл «{target_label}» в боевом Home Assistant.", "route": "prod_ha_missing", "fx": None}
+        if st_obj.get("state") in ("unavailable", "unknown"):
+            return {"handled": True, "speech": f"Устройство «{target_label}» сейчас не в сети в боевом Home Assistant.", "route": "prod_ha_unavail", "fx": None}
+
+        dom = target_eid.split(".")[0]
+
+        # Brightness / color controls on lights
+        if dom == "light" and wants_light_adj and not (is_off and not color_rgb and not bri_m):
+            payload: dict[str, Any] = {"entity_id": target_eid}
+            desc_parts = []
+            if bri_m:
+                pct = max(1, min(100, int(bri_m.group(1))))
+                payload["brightness_pct"] = pct
+                desc_parts.append(f"яркость {pct}%")
+            elif wants_brighter or wants_dimmer:
+                cur_bri = int(((st_obj.get("attributes") or {}).get("brightness") or 128))
+                cur_pct = round(cur_bri * 100 / 255)
+                new_pct = min(100, cur_pct + 25) if wants_brighter else max(5, cur_pct - 25)
+                payload["brightness_pct"] = new_pct
+                desc_parts.append(f"яркость {new_pct}%")
+            if color_rgb:
+                payload["rgb_color"] = list(color_rgb)
+                desc_parts.append("цвет")
+            ok = await self.call_service("light", "turn_on", payload)
+            return {
+                "handled": True,
+                "speech": (f"Обновил {target_label}: {', '.join(desc_parts)}." if ok else f"Не удалось изменить {target_label}."),
+                "route": "prod_ha_light_adj",
+                "fx": "on" if ok else None,
+            }
+
+        # Standard turn_on / turn_off / toggle
+        svc = "turn_on" if is_on else ("turn_off" if is_off else "toggle")
+        if dom == "script":
+            svc = "turn_on"
+        ok = await self.call_service(dom, svc, {"entity_id": target_eid})
+        if not ok:
+            return {"handled": True, "speech": f"Не удалось выполнить команду для «{target_label}».", "route": "prod_ha_err", "fx": None}
+
+        fx_val = "on" if svc == "turn_on" else ("off" if svc == "turn_off" else None)
+        verb_ru = "Включил" if svc == "turn_on" else ("Выключил" if svc == "turn_off" else "Переключил")
+        return {
+            "handled": True,
+            "speech": f"{verb_ru} {target_label}.",
+            "route": "prod_ha_ctrl",
+            "fx": fx_val,
+        }

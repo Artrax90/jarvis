@@ -87,6 +87,7 @@ from .skills_engine import (
 )
 from .live_features import handle_ada_voice_skill
 from .routers_ext import build_live_router
+from .ha_prod import ProdHAClient
 from .smart_skills import handle_smart_speaker_skill
 from .speaker_id import SpeakerIdentifier
 from .smart_turn import SmartTurnDetector
@@ -111,6 +112,7 @@ speaker_id = SpeakerIdentifier()
 smart_turn = SmartTurnDetector()
 tracker = AudioStatsTracker(db=db, speaker_id=speaker_id, smart_turn=smart_turn)
 scheduler = JarvisScheduler(db)
+prod_ha = ProdHAClient()
 tg_gateway = JarvisTelegramGateway(scheduler)
 vision_bridge = FrigateVisionBridge(db, scheduler)
 scheduler.vision_bridge = vision_bridge
@@ -261,6 +263,8 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(backfill_missing_embeddings(db))
     _schedule_fact_refill()
     asyncio.create_task(scheduler.sync_display_mode_mood(force=True))
+    if prod_ha.enabled:
+        asyncio.create_task(prod_ha.get_states(force=True))
     try:
         _tee_server = await start_wyoming_tee(
             WYOMING_LISTEN_PORT, WYOMING_UPSTREAM_HOST, WYOMING_UPSTREAM_PORT, tracker
@@ -271,6 +275,7 @@ async def lifespan(app: FastAPI):
     await vision_bridge.stop()
     await tg_gateway.stop()
     await scheduler.stop()
+    await prod_ha.close()
     if _DS_SESSION is not None and not _DS_SESSION.closed:
         await _DS_SESSION.close()
     if _tee_server:
@@ -296,6 +301,7 @@ class ProcessRequest(BaseModel):
     current_volume: float | None = None
     has_active_media: bool = False
     has_active_timer: bool = False
+    source: str = "speaker"
 
 
 class ProcessResponse(BaseModel):
@@ -2215,9 +2221,12 @@ app.include_router(build_live_router(db, scheduler))
 
 
 @app.get("/ha/states")
-async def ha_states_proxy(domain: str = "", prefix: str = "") -> dict:
+async def ha_states_proxy(domain: str = "", prefix: str = "", source: str = "") -> dict:
     """Safe read-only HA state snapshot for self-coded skills."""
-    states = await scheduler._ha_get("/api/states")
+    if source.strip().lower() == "prod" and prod_ha.enabled:
+        states = await prod_ha.get_states()
+    else:
+        states = await scheduler._ha_get("/api/states")
     if not isinstance(states, list):
         return {"ok": False, "error": "HA unavailable", "states": []}
     dom = domain.strip().lower()
@@ -3816,6 +3825,30 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
     if sk_exec is not None:
         return _resp(handled=True, speech=sk_exec[0], cont=follow_up_active)
 
+    # 5a. Production Home Assistant control & queries (lights, switches, vacuum, TV, climate, dynamic entities)
+    if prod_ha.enabled:
+        _prod_res = await prod_ha.handle_command(
+            req.raw_text or req.text,
+            sp_role=sp_role,
+            from_speaker=(req.source == "speaker"),
+        )
+        if _prod_res is not None:
+            _pr_route = str(_prod_res.get("route") or "prod_ha")
+            _pr_fx = _prod_res.get("fx")
+            if (
+                req.source == "speaker"
+                and _pr_fx in ("on", "off")
+                and _pr_route in ("prod_ha_ctrl", "prod_ha_area", "prod_ha_script")
+            ):
+                _fx_svc = (
+                    "esp32_s3_jarvis_test_play_device_on_sound"
+                    if _pr_fx == "on"
+                    else "esp32_s3_jarvis_test_play_device_off_sound"
+                )
+                asyncio.create_task(scheduler._ha_post(f"/api/services/esphome/{_fx_svc}", {}))
+                return _resp(handled=True, speech="", silent_close=True, cont=False, route=f"{_pr_route}_fx")
+            return _resp(handled=True, speech=_prod_res["speech"], cont=follow_up_active, route=_pr_route)
+
     # 5b. Proactive first-morning briefing (06:00-11:30, once per day on short morning greeting)
     now_dt = datetime.now()
     now_mins = now_dt.hour * 60 + now_dt.minute
@@ -3996,6 +4029,13 @@ async def process_query(req: ProcessRequest) -> ProcessResponse:
         )
 
     _user_asks_repeat = bool(re.search(r"\b(?:повтори|ещ[её]\s+про|подробнее\s+про|снова\s+про|опять\s+про|напомни\s+про|продолжи\s+про)\b", t_clean))
+    if prod_ha.enabled:
+        try:
+            _ph_sum = await prod_ha.build_prompt_summary()
+            if _ph_sum:
+                br_bits.append(_ph_sum)
+        except Exception:
+            pass
     if not _user_asks_repeat:
         _cov_rows = db.list_covered_topics(limit=35)
         if _cov_rows:
@@ -4177,3 +4217,100 @@ async def ui_del_integration(integration_id: int) -> dict:
 @app.get("/api/ui/devops/docker")
 async def ui_devops_docker() -> dict:
     return await get_local_docker_summary()
+
+
+# --- Production Home Assistant Integration Endpoints (for custom_components/jarvis_brain) ---
+class ProdHaConversePayload(BaseModel):
+    text: str
+    conversation_id: str | None = None
+    device_id: str | None = None
+    language: str = "ru"
+
+
+@app.get("/api/ha_prod/status")
+async def api_ha_prod_status() -> dict:
+    if not prod_ha.enabled:
+        return {"ok": False, "enabled": False}
+    states = await prod_ha.get_states()
+    lights_on = [
+        x["entity_id"] for x in states
+        if str(x.get("entity_id", "")).startswith("light.") and x.get("state") == "on"
+    ]
+    return {
+        "ok": bool(states),
+        "enabled": True,
+        "url": prod_ha.url,
+        "total_entities": len(states),
+        "lights_on": lights_on,
+    }
+
+
+@app.get("/api/ha_prod/entities")
+async def api_ha_prod_entities(domain: str = "") -> dict:
+    if not prod_ha.enabled:
+        return {"ok": False, "entities": []}
+    states = await prod_ha.get_states()
+    dom = domain.strip().lower()
+    items = []
+    for s in states:
+        eid = str(s.get("entity_id") or "")
+        if dom and not eid.startswith(f"{dom}."):
+            continue
+        items.append({
+            "entity_id": eid,
+            "state": s.get("state"),
+            "friendly_name": (s.get("attributes") or {}).get("friendly_name", eid),
+            "area": prod_ha._entity_area.get(eid, ""),
+        })
+    return {"ok": True, "count": len(items), "entities": items}
+
+
+@app.post("/api/ha_prod/service")
+async def api_ha_prod_service(req: HaServicePayload) -> dict:
+    if not prod_ha.enabled:
+        return {"ok": False, "error": "HA_PROD_URL not configured"}
+    dom = req.domain.strip().lower()
+    svc = req.service.strip().lower()
+    if dom not in _SAFE_HA_DOMAINS or not re.fullmatch(r"[a-z0-9_]+", svc):
+        return {"ok": False, "error": f"domain or service not allowed: {dom}.{svc}"}
+    if req.is_test:
+        return {"ok": True, "dry_run": True, "domain": dom, "service": svc, "data": req.data}
+    ok = await prod_ha.call_service(dom, svc, req.data or {})
+    return {"ok": ok, "domain": dom, "service": svc}
+
+
+@app.post("/api/ha_prod/converse")
+async def api_ha_prod_converse(req: ProdHaConversePayload) -> dict:
+    raw = (req.text or "").strip()
+    if not raw:
+        return {"speech": "Я слушаю, сэр.", "continue_conversation": False}
+    pr = await process_query(
+        ProcessRequest(
+            text=raw,
+            raw_text=raw,
+            conversation_id=req.conversation_id or "ha_prod_assist",
+            device_id=req.device_id,
+            source="ha_prod_assist",
+        )
+    )
+    if pr.handled and (pr.speech or "").strip():
+        return {"speech": pr.speech, "continue_conversation": pr.continue_conversation}
+    # Fallback to 3-tier LLM with Jarvis persona, memory & live prod HA state
+    ctx_parts = []
+    if pr.profile_context:
+        ctx_parts.append(pr.profile_context)
+    if pr.memory_context:
+        ctx_parts.append("Память:\n" + pr.memory_context)
+    if pr.brain_context:
+        ctx_parts.append("Текущее состояние: " + pr.brain_context)
+    sys_prompt = (
+        "Ты — Джарвис, умный голосовой ассистент дома (обращение на «вы» или «сэр», коротко, по-русски, без markdown и эмодзи, 1–3 предложения). "
+        "Отвечай естественно и по делу.\n"
+        + ("\n".join(ctx_parts) + "\n" if ctx_parts else "")
+        + f"\nВопрос пользователя: {raw}"
+    )
+    reply = await llm_generate_text(sys_prompt, max_tokens=260, temperature=0.5, timeout_sec=12.0)
+    if reply:
+        reply = re.sub(r"\*\*|__|`|#", "", reply).strip()
+        return {"speech": reply, "continue_conversation": pr.continue_conversation}
+    return {"speech": "Не понял запрос, уточните, пожалуйста.", "continue_conversation": False}
