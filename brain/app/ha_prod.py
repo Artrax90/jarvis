@@ -100,7 +100,7 @@ _ENTITY_SYNONYMS: list[tuple[str, str, str]] = [
     (r"\b(?:индикатор\w*(?:\s+шлюз\w*)?|подсветк\w*\s+шлюз\w*|ламп\w*\s+шлюз\w*)\b", "light.lumi_mgl03_09bc_indicator_light", "индикатор шлюза"),
     (r"\b(?:лент\w*|yeelight|илайт|йелайт|подсветк\w*)\b", "light.yeelight_stripe_0x0000000012a85e99", "ленту Yeelight"),
     (r"\b(?:филипс\w*|филлипс\w*|philips|ламп\w*\s+шар|умн\w*\s+ламп\w*|шар(?:ик)?)\b", "light.xiaomi_philips_smart_led_ball", "лампу шар Филипс"),
-    (r"\b(?:потолок\w*|потолочн\w*(?:\s+(?:свет\w*|подсветк\w*|лент\w*|ламп\w*))?|wled|влед|дабл[\s-]?ю[\s-]?лед|w[\s-]?led|w[\s-]?red|в[\s-]?ред|вэ[\s-]?лед|дубль[\s-]?ве[\s-]?лед|светодиод\w*\s+подсветк\w*|светодиодк\w*)\b", "light.wled", "потолок"),
+    (r"\b(?:потол(?:ок|к)\w*|потолочн\w*(?:\s+(?:свет\w*|подсветк\w*|лент\w*|ламп\w*))?|wled|влед|дабл[\s-]?ю[\s-]?лед|w[\s-]?led|w[\s-]?red|в[\s-]?ред|вэ[\s-]?лед|дубль[\s-]?ве[\s-]?лед|светодиод\w*\s+подсветк\w*|светодиодк\w*)\b", "light.wled", "потолок"),
     (r"\b(?:lamp)\b", "light.philips_ceiling_d35f_light", "лампу"),
     (r"\b(?:туалет\w*)\b", "__AREA_TOILET_LIGHT__", "свет в туалете"),
     (r"\b(?:arwen|арвен|люстр\w*)\b", "light.yeelink_ceilc_8420_switch_status", "люстру Arwen"),
@@ -532,7 +532,7 @@ class ProdHAClient:
         wants_cold = bool(re.search(r"\b(?:холодн\w*|похолоднее|ледян\w*|дневн\w*|бодрящ\w*)\b", low))
         wants_neutral = bool(re.search(r"\b(?:нейтральн\w*|обычн\w*\s+(?:свет|цвет)|нормальн\w*\s+(?:свет|цвет)|стандартн\w*\s+(?:свет|цвет))\b", low))
         has_recent_light = bool(self._last_light_eid and (time.monotonic() - self._last_light_ts) < 120.0)
-        has_light_kw = bool(re.search(r"\b(?:свет|ламп|лент|подсветк|wled|влед|клавиатур|потолок|потолоч|шар|цвет|оттен|спектр|освещ|кельвин|к\b|k\b)", low))
+        has_light_kw = bool(re.search(r"\b(?:свет|ламп|лент|подсветк|wled|влед|клавиатур|потолок|потолк|потолоч|шар|цвет|оттен|спектр|освещ|кельвин|к\b|k\b)", low))
         target_kelvin: int | None = None
         kelvin_label = ""
         if kelvin_m and (has_light_kw or has_recent_light):
