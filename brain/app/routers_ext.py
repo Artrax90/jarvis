@@ -106,7 +106,9 @@ def build_live_router(db, scheduler) -> APIRouter:
 
     @router.post("/api/adaptive_display")
     async def api_set_adaptive_display(payload: dict) -> dict:
-        db.set_setting("adaptive_disp_enabled", "1" if payload.get("enabled") else "0")
+        was_enabled = db.get_setting("adaptive_disp_enabled", "0") == "1"
+        now_enabled = bool(payload.get("enabled"))
+        db.set_setting("adaptive_disp_enabled", "1" if now_enabled else "0")
         if payload.get("night_start"):
             db.set_setting("adaptive_disp_night_start", str(payload["night_start"]).strip()[:5])
         if payload.get("night_end"):
@@ -125,7 +127,12 @@ def build_live_router(db, scheduler) -> APIRouter:
                     pass
         # Reset phase so scheduler applies immediately on next tick if enabled
         db.set_setting("adaptive_disp_last_phase", "")
-        return {"ok": True, **get_adaptive_display_config(db)}
+        cfg = get_adaptive_display_config(db)
+        # When turning auto-schedule OFF, restore daytime brightness and volume right away
+        if was_enabled and not now_enabled:
+            await scheduler._ha_post("/api/services/number/set_value", {"entity_id": DISP_BRI_ENTITY, "value": cfg["day_bri"]})
+            await scheduler._ha_post("/api/services/number/set_value", {"entity_id": "number.dzharvis_kolonka_test_gromkost_kolonki", "value": cfg["day_vol"]})
+        return {"ok": True, **cfg}
 
     @router.get("/api/ha/entities")
     async def api_ha_entities() -> dict:
