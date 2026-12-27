@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Camera,
   Cloud,
@@ -71,6 +71,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
   const [workAddr, setWorkAddr] = useState('')
   const [addrDirty, setAddrDirty] = useState(false)
   const [addrBusy, setAddrBusy] = useState(false)
+  const addrDirtyRef = useRef(false)
   const [tomtomKey, setTomtomKey] = useState('')
   const [hasTomtomKey, setHasTomtomKey] = useState(false)
   const [adEnabled, setAdEnabled] = useState(false)
@@ -82,6 +83,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
   const [adDayVol, setAdDayVol] = useState(50)
   const [adDirty, setAdDirty] = useState(false)
   const [adBusy, setAdBusy] = useState(false)
+  const adDirtyRef = useRef(false)
   const [camKey, setCamKey] = useState(0)
   const [camVisible, setCamVisible] = useState(false)
   const [projName, setProjName] = useState('')
@@ -93,12 +95,12 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
       if (r.ok) {
         const d = (await r.json()) as HudData
         setHud(d)
-        if (!addrDirty) {
+        if (!addrDirtyRef.current) {
           setHomeAddr(d.home_address || '')
           setWorkAddr(d.work_address || '')
         }
         setHasTomtomKey(Boolean(d.has_tomtom_key))
-        if (!adDirty && d.adaptive_display) {
+        if (!adDirtyRef.current && d.adaptive_display) {
           setAdEnabled(Boolean(d.adaptive_display.enabled))
           setAdNightStart(d.adaptive_display.night_start || '23:30')
           setAdNightEnd(d.adaptive_display.night_end || '07:30')
@@ -148,6 +150,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
       if (d.ok) {
         setHomeAddr(d.home_address || '')
         setWorkAddr(d.work_address || '')
+        addrDirtyRef.current = false
         setAddrDirty(false)
         notify('Адреса сохранены')
       } else {
@@ -179,15 +182,16 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
     }
   }
 
-  const saveAdaptiveDisplay = async () => {
+  const saveAdaptiveDisplay = async (overrideEnabled?: boolean) => {
     setAdBusy(true)
+    const wantEn = overrideEnabled !== undefined ? overrideEnabled : adEnabled
     try {
       const r = await fetch('/api/adaptive_display', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          enabled: adEnabled,
+          enabled: wantEn,
           night_start: adNightStart,
           night_end: adNightEnd,
           night_bri: adNightBri,
@@ -198,8 +202,9 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
       })
       const d = (await r.json()) as { ok: boolean }
       if (d.ok) {
+        adDirtyRef.current = false
         setAdDirty(false)
-        notify('Расписание авто-яркости и громкости сохранено!')
+        notify(wantEn ? 'Авто-яркость и громкость ВКЛЮЧЕНЫ!' : 'Авто-яркость и громкость ВЫКЛЮЧЕНЫ')
       } else {
         notify('Не удалось сохранить расписание')
       }
@@ -346,6 +351,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
               value={homeAddr}
               onChange={(e) => {
                 setHomeAddr(e.target.value)
+                addrDirtyRef.current = true
                 setAddrDirty(true)
               }}
               style={{ padding: '6px 10px', borderRadius: 9, border: '1px solid rgba(148,163,184,0.22)', fontSize: 12.5, background: 'transparent' }}
@@ -355,6 +361,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
               value={workAddr}
               onChange={(e) => {
                 setWorkAddr(e.target.value)
+                addrDirtyRef.current = true
                 setAddrDirty(true)
               }}
               style={{ padding: '6px 10px', borderRadius: 9, border: '1px solid rgba(148,163,184,0.22)', fontSize: 12.5, background: 'transparent' }}
@@ -436,8 +443,11 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
                 type="checkbox"
                 checked={adEnabled}
                 onChange={(e) => {
-                  setAdEnabled(e.target.checked)
+                  const nxt = e.target.checked
+                  setAdEnabled(nxt)
+                  adDirtyRef.current = true
                   setAdDirty(true)
+                  void saveAdaptiveDisplay(nxt)
                 }}
               />
               {adEnabled ? 'Включено' : 'Выключено'}
@@ -451,6 +461,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
                 value={adNightStart}
                 onChange={(e) => {
                   setAdNightStart(e.target.value)
+                  adDirtyRef.current = true
                   setAdDirty(true)
                 }}
                 style={{ padding: '5px 8px', borderRadius: 8, border: '1px solid rgba(148,163,184,0.2)', background: 'transparent' }}
@@ -463,6 +474,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
                 value={adNightEnd}
                 onChange={(e) => {
                   setAdNightEnd(e.target.value)
+                  adDirtyRef.current = true
                   setAdDirty(true)
                 }}
                 style={{ padding: '5px 8px', borderRadius: 8, border: '1px solid rgba(148,163,184,0.2)', background: 'transparent' }}
@@ -478,6 +490,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
                 value={adNightBri}
                 onChange={(e) => {
                   setAdNightBri(Number(e.target.value))
+                  adDirtyRef.current = true
                   setAdDirty(true)
                 }}
               />
@@ -492,6 +505,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
                 value={adDayBri}
                 onChange={(e) => {
                   setAdDayBri(Number(e.target.value))
+                  adDirtyRef.current = true
                   setAdDirty(true)
                 }}
               />
@@ -506,6 +520,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
                 value={adNightVol}
                 onChange={(e) => {
                   setAdNightVol(Number(e.target.value))
+                  adDirtyRef.current = true
                   setAdDirty(true)
                 }}
               />
@@ -520,6 +535,7 @@ export function LiveWidgets({ notify }: { notify: (msg: string) => void }) {
                 value={adDayVol}
                 onChange={(e) => {
                   setAdDayVol(Number(e.target.value))
+                  adDirtyRef.current = true
                   setAdDirty(true)
                 }}
               />

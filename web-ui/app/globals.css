@@ -267,3 +267,156 @@ html[data-theme="dark"] .auto-modal-surface {
   border: 1px solid rgba(148, 163, 184, 0.2) !important;
   color: #f1f5f9 !important;
 }
+
+/* Settings & Flasher full dark theme coverage */
+html[data-theme="dark"] .settings-nav {
+  background: #131926 !important;
+  border-color: rgba(148, 163, 184, 0.15) !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25) !important;
+}
+html[data-theme="dark"] .settings-nav button {
+  color: #94a3b8 !important;
+}
+html[data-theme="dark"] .settings-nav button:hover {
+  background: rgba(255, 255, 255, 0.05) !important;
+  color: #e2e8f0 !important;
+}
+html[data-theme="dark"] .settings-nav button.selected {
+  background: rgba(56, 189, 248, 0.14) !important;
+  color: #e0f2fe !important;
+}
+html[data-theme="dark"] .settings-nav button.selected svg {
+  color: #38bdf8 !important;
+}
+html[data-theme="dark"] .field > span,
+html[data-theme="dark"] .panel-lede,
+html[data-theme="dark"] .entity-heading,
+html[data-theme="dark"] .settings-footer,
+html[data-theme="dark"] .radio-cards small,
+html[data-theme="dark"] .locked-note,
+html[data-theme="dark"] .wizard-intro p,
+html[data-theme="dark"] .wizard-footer,
+html[data-theme="dark"] .wizard-step,
+html[data-theme="dark"] .board-card small,
+html[data-theme="dark"] .connection-choice-head small,
+html[data-theme="dark"] .port-detected,
+html[data-theme="dark"] .server-serial div small,
+html[data-theme="dark"] .flash-summary small,
+html[data-theme="dark"] .flash-stage-list > div,
+html[data-theme="dark"] .console-footer,
+html[data-theme="dark"] .flasher-tip p,
+html[data-theme="dark"] .home-card-top,
+html[data-theme="dark"] .home-card-meta,
+html[data-theme="dark"] .bottom-note,
+html[data-theme="dark"] .user-mini small,
+html[data-theme="dark"] .nav-label,
+html[data-theme="dark"] .brand small {
+  color: #94a3b8 !important;
+}
+html[data-theme="dark"] .provider-card,
+html[data-theme="dark"] .radio-cards label,
+html[data-theme="dark"] .board-card,
+html[data-theme="dark"] .connection-choice,
+html[data-theme="dark"] .download-button,
+html[data-theme="dark"] .search-box {
+  background: #1a2233 !important;
+  border-color: rgba(148, 163, 184, 0.16) !important;
+  color: #e2e8f0 !important;
+}
+html[data-theme="dark"] .provider-card:hover,
+html[data-theme="dark"] .radio-cards label:hover,
+html[data-theme="dark"] .board-card:hover {
+  background: #202a40 !important;
+  border-color: rgba(56, 189, 248, 0.35) !important;
+}
+html[data-theme="dark"] .provider-active,
+html[data-theme="dark"] .board-card.board-selected {
+  background: rgba(56, 189, 248, 0.14) !important;
+  border-color: rgba(56, 189, 248, 0.5) !important;
+  color: #e0f2fe !important;
+}
+html[data-theme="dark"] .radio-cards strong,
+html[data-theme="dark"] .wizard-intro strong,
+html[data-theme="dark"] .wizard-step.current,
+html[data-theme="dark"] .board-card strong,
+html[data-theme="dark"] .connection-choice-head strong,
+html[data-theme="dark"] .server-serial div span,
+html[data-theme="dark"] .flash-summary strong,
+html[data-theme="dark"] .flash-progress-head,
+html[data-theme="dark"] .flash-stage-list > div.stage-done,
+html[data-theme="dark"] .home-card-title,
+html[data-theme="dark"] .fact-row p {
+  color: #f1f5f9 !important;
+}
+html[data-theme="dark"] .board-illustration {
+  background: radial-gradient(ellipse, #23304a, #111827) !important;
+}
+html[data-theme="dark"] .flash-chip,
+html[data-theme="dark"] .wizard-icon,
+html[data-theme="dark"] .panel-icon,
+html[data-theme="dark"] .count-pill,
+html[data-theme="dark"] .phonetic-tag,
+html[data-theme="dark"] .kind-tag,
+html[data-theme="dark"] .reminder-icon,
+html[data-theme="dark"] .user-avatar,
+html[data-theme="dark"] .skill-glyph,
+html[data-theme="dark"] .port-name,
+html[data-theme="dark"] .brand-mark,
+html[data-theme="dark"] .avatar {
+  background: #1e293b !important;
+  border-color: rgba(148, 163, 184, 0.2) !important;
+  color: #cbd5e1 !important;
+}
+html[data-theme="dark"] .progress-track {
+  background: #1e293b !important;
+}
+html[data-theme="dark"] .recommended,
+html[data-theme="dark"] .wizard-step.completed > span {
+  background: rgba(34, 197, 94, 0.14) !important;
+  border-color: rgba(34, 197, 94, 0.35) !important;
+  color: #4ade80 !important;
+}
+html[data-theme="dark"] .flasher-tip {
+  background: rgba(245, 158, 11, 0.1) !important;
+  border-color: rgba(245, 158, 11, 0.28) !important;
+  color: #fbbf24 !important;
+}
+html[data-theme="dark"] .flasher-tip strong {
+  color: #fcd34d !important;
+}
+html[data-theme="dark"] .buffer-status {
+  background: rgba(245, 158, 11, 0.16) !important;
+  color: #fbbf24 !important;
+}
+html[data-theme="dark"] .ai-avatar {
+  background: rgba(56, 189, 248, 0.16) !important;
+  color: #38bdf8 !important;
+}
+html[data-theme="dark"] .toggle {
+  background: #334155 !important;
+}
+html[data-theme="dark"] .toggle.is-on {
+  background: #22c55e !important;
+}
+html[data-theme="dark"] .settings-footer,
+html[data-theme="dark"] .server-serial,
+html[data-theme="dark"] .wizard-footer,
+html[data-theme="dark"] .sidebar-divider,
+html[data-theme="dark"] .user-mini {
+  border-color: rgba(148, 163, 184, 0.12) !important;
+}
+html[data-theme="dark"] .primary-button,
+html[data-theme="dark"] .connect-button,
+html[data-theme="dark"] .connect-port,
+html[data-theme="dark"] .flash-primary,
+html[data-theme="dark"] .save-button {
+  background: #0284c7 !important;
+  border-color: #0284c7 !important;
+  color: #fff !important;
+}
+html[data-theme="dark"] .route-options label,
+html[data-theme="dark"] .field,
+html[data-theme="dark"] .provider-symbol,
+html[data-theme="dark"] .field-wrap button {
+  color: #cbd5e1 !important;
+}
