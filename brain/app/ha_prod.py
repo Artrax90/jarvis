@@ -101,7 +101,7 @@ _ENTITY_SYNONYMS: list[tuple[str, str, str]] = [
     (r"\b(?:wled|влед|дабл[\s-]?ю[\s-]?лед|светодиод\w*\s+подсветк\w*|светодиодк\w*)\b", "light.wled", "подсветку WLED"),
     (r"\b(?:лент\w*|yeelight|илайт|йелайт|подсветк\w*)\b", "light.yeelight_stripe_0x0000000012a85e99", "ленту Yeelight"),
     (r"\b(?:филипс\w*|филлипс\w*|philips|ламп\w*\s+шар|умн\w*\s+ламп\w*|шар(?:ик)?)\b", "light.xiaomi_philips_smart_led_ball", "лампу шар Филипс"),
-    (r"\b(?:потолочн\w*\s+ламп\w*|ламп\w*\s+в\s+спальн\w*|lamp)\b", "light.philips_ceiling_d35f_light", "потолочную лампу"),
+    (r"\b(?:потолок\w*|потолочн\w*(?:\s+(?:ламп\w*|свет\w*))?|lamp)\b", "light.philips_ceiling_d35f_light", "потолочную лампу"),
     (r"\b(?:туалет\w*)\b", "__AREA_TOILET_LIGHT__", "свет в туалете"),
     (r"\b(?:arwen|арвен|люстр\w*)\b", "light.yeelink_ceilc_8420_switch_status", "люстру Arwen"),
     (r"\b(?:кондиционер\w*|конде[йяю])\b", "switch.konditsioner", "кондиционер"),
@@ -193,6 +193,8 @@ class ProdHAClient:
         self._entity_area: dict[str, str] = {}
         self._entity_aliases: dict[str, list[str]] = {}
         self._areas: dict[str, str] = {}
+        self._last_light_eid: str | None = None
+        self._last_light_ts: float = 0.0
 
     @property
     def enabled(self) -> bool:
@@ -470,25 +472,27 @@ class ProdHAClient:
 
         # Brightness / Color / Color-temp (warm/cold/neutral/kelvin) adjustments
         bri_m = re.search(r"\bяркость\b.*?\b(\d{1,3})\s*(?:%|процент\w*)?", low) or re.search(r"\bна\s+(\d{1,3})\s*(?:%|процент\w*)", low)
-        wants_brighter = bool(re.search(r"\b(?:поярче|прибав\w*\s+яркость|увелич\w*\s+яркость)\b", low))
-        wants_dimmer = bool(re.search(r"\b(?:потусклее|потемнее|убав\w*\s+яркость|уменьш\w*\s+яркость)\b", low))
+        wants_brighter = bool(re.search(r"\b(?:поярче|ярче|прибав\w*\s+яркость|увелич\w*\s+яркость)\b", low))
+        wants_dimmer = bool(re.search(r"\b(?:потусклее|потемнее|тусклее|темнее|убав\w*\s+яркость|уменьш\w*\s+яркость)\b", low))
         color_rgb = next((rgb for stem, rgb in _COLOR_RGB_MAP.items() if re.search(rf"\b{stem}[а-я]*\b", low)), None)
         kelvin_m = re.search(r"\b([1-6]\d{3})\s*(?:к|k|кельвин\w*)?\b", low)
-        wants_warm = bool(re.search(r"\b(?:тепл\w*|мягк\w*|уютн\w*|желтоват\w*)\b", low))
-        wants_cold = bool(re.search(r"\b(?:холодн\w*|ледян\w*|дневн\w*|бодрящ\w*)\b", low))
+        wants_warm = bool(re.search(r"\b(?:тепл\w*|потеплее|мягк\w*|уютн\w*|желтоват\w*)\b", low))
+        wants_cold = bool(re.search(r"\b(?:холодн\w*|похолоднее|ледян\w*|дневн\w*|бодрящ\w*)\b", low))
         wants_neutral = bool(re.search(r"\b(?:нейтральн\w*|обычн\w*\s+(?:свет|цвет)|нормальн\w*\s+(?:свет|цвет)|стандартн\w*\s+(?:свет|цвет))\b", low))
+        has_recent_light = bool(self._last_light_eid and (time.monotonic() - self._last_light_ts) < 120.0)
+        has_light_kw = bool(re.search(r"\b(?:свет|ламп|лент|подсветк|wled|влед|клавиатур|потолок|потолоч|шар|цвет|оттен|спектр|освещ|кельвин|к\b|k\b)", low))
         target_kelvin: int | None = None
         kelvin_label = ""
-        if kelvin_m and re.search(r"\b(?:свет|ламп|лент|подсветк|цвет|кельвин|к\b|k\b)", low):
+        if kelvin_m and (has_light_kw or has_recent_light):
             target_kelvin = int(kelvin_m.group(1))
             kelvin_label = f"{target_kelvin}K"
-        elif wants_warm and re.search(r"\b(?:свет|ламп|лент|подсветк|цвет|оттен|спектр|освещ)", low):
+        elif wants_warm and (has_light_kw or has_recent_light):
             target_kelvin = 3000
             kelvin_label = "тёплый свет"
-        elif wants_cold and re.search(r"\b(?:свет|ламп|лент|подсветк|цвет|оттен|спектр|освещ)", low):
+        elif wants_cold and (has_light_kw or has_recent_light):
             target_kelvin = 5700
             kelvin_label = "холодный свет"
-        elif wants_neutral and re.search(r"\b(?:свет|ламп|лент|подсветк|цвет|оттен|спектр|освещ)", low):
+        elif wants_neutral and (has_light_kw or has_recent_light):
             target_kelvin = 4200
             kelvin_label = "нейтральный свет"
 
@@ -497,7 +501,7 @@ class ProdHAClient:
             or wants_brighter
             or wants_dimmer
             or target_kelvin is not None
-            or (color_rgb and re.search(r"\b(?:свет|ламп|лент|подсветк|wled|влед|клавиатур|цвет)\b", low))
+            or (color_rgb and (has_light_kw or has_recent_light))
         )
 
         if not (is_on or is_off or is_toggle or wants_light_adj):
@@ -617,6 +621,12 @@ class ProdHAClient:
                 target_eid = dyn["entity_id"]
                 target_label = _friendly_ru(dyn)
 
+        # Follow-up target memory: "а теперь сделай тёплым" / "поярче" / "выключи её" within 2 min
+        if target_eid is None and has_recent_light and (wants_light_adj or re.search(r"\b(?:е[её]|его|обратно|также)\b", low)):
+            target_eid = self._last_light_eid
+            if target_eid and target_eid in self._states_by_id:
+                target_label = _friendly_ru(self._states_by_id[target_eid])
+
         if not target_eid:
             return None
 
@@ -685,6 +695,9 @@ class ProdHAClient:
             if len(payload) == 1:
                 return {"handled": True, "speech": f"Лампа «{target_label}» не поддерживает такую настройку цвета.", "route": "prod_ha_unsupported", "fx": None}
             ok = await self.call_service("light", "turn_on", payload)
+            if ok:
+                self._last_light_eid = target_eid
+                self._last_light_ts = time.monotonic()
             return {
                 "handled": True,
                 "speech": (f"Обновил {target_label}: {', '.join(desc_parts)}." if ok else f"Не удалось изменить {target_label}."),
@@ -699,6 +712,9 @@ class ProdHAClient:
         ok = await self.call_service(dom, svc, {"entity_id": target_eid})
         if not ok:
             return {"handled": True, "speech": f"Не удалось выполнить команду для «{target_label}».", "route": "prod_ha_err", "fx": None}
+        if dom == "light":
+            self._last_light_eid = target_eid
+            self._last_light_ts = time.monotonic()
 
         fx_val = "on" if svc == "turn_on" else ("off" if svc == "turn_off" else None)
         verb_ru = "Включил" if svc == "turn_on" else ("Выключил" if svc == "turn_off" else "Переключил")
